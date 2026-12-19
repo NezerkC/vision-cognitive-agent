@@ -284,6 +284,9 @@ REGLAS Y HERRAMIENTAS DISPONIBLES:
           }
 
           let toolResult = "";
+          // Rust owns the workspace root and confirms any change with a native dialog.
+          const ensureWorkspace = () =>
+            invoke<string>('set_workspace_root', { path: settings.currentWorkspacePath });
 
           if (toolName === 'web_search') {
             setActionStatus(`Buscando en DuckDuckGo: "${args.query}"...`);
@@ -291,6 +294,7 @@ REGLAS Y HERRAMIENTAS DISPONIBLES:
           } else if (toolName === 'read_file') {
             setActionStatus(`Leyendo archivo: ${args.path}...`);
             try {
+              await ensureWorkspace();
               toolResult = await invoke<string>('read_file_content', { path: args.path });
             } catch (err) {
               toolResult = `Error al leer archivo: ${err}`;
@@ -302,7 +306,9 @@ REGLAS Y HERRAMIENTAS DISPONIBLES:
               toolResult = `Error: La ejecución de ${toolName} está bloqueada porque el agente está configurado en nivel 'Solo Lectura'.`;
             } else {
               let isApproved = true;
-              if (permLevel === 'ask') {
+              // Shell commands are always confirmed by a native dialog in Rust,
+              // so the in-page modal would only ask twice.
+              if (permLevel === 'ask' && toolName === 'write_file') {
                 setActionStatus(`Solicitando permiso para ejecutar ${toolName}...`);
                 isApproved = await requestToolApproval(toolName, args);
               }
@@ -313,16 +319,19 @@ REGLAS Y HERRAMIENTAS DISPONIBLES:
                 if (toolName === 'write_file') {
                   setActionStatus(`Escribiendo archivo: ${args.path}...`);
                   try {
+                    await ensureWorkspace();
                     toolResult = await invoke<string>('write_file_content', { path: args.path, content: args.content });
                   } catch (err) {
                     toolResult = `Error al escribir archivo: ${err}`;
                   }
                 } else if (toolName === 'execute_powershell') {
-                  setActionStatus(`Ejecutando PowerShell: ${args.command}...`);
+                  setActionStatus(`Esperando confirmación para ejecutar: ${args.command}...`);
                   try {
-                    const execRes = await invoke<any>('execute_powershell_command', { 
-                      command: args.command, 
-                      cwd: args.cwd || settings.currentWorkspacePath 
+                    await ensureWorkspace();
+                    // Rust defaults to the authorized workspace root when cwd is null.
+                    const execRes = await invoke<any>('execute_powershell_command', {
+                      command: args.command,
+                      cwd: args.cwd || null
                     });
                     toolResult = `Exit Code: ${execRes.exit_code}\nSTDOUT:\n${execRes.stdout}\nSTDERR:\n${execRes.stderr}`;
                   } catch (err) {
