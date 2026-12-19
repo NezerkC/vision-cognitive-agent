@@ -6,6 +6,8 @@ import urllib.request
 
 import psutil
 
+from core import paths
+
 logger = logging.getLogger("GestorLlamaCpp")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] GestorLlamaCpp: %(message)s")
 
@@ -206,7 +208,7 @@ set BUILD_DIR={folder_path}\\
   -ngl {ngl} -fa {fa} -ctk {ctk} -ctv {ctv} -c {ctx} ^
 {mtp_cmd}  --port {port} --host {host}
 """
-    output_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "bats")
+    output_dir = str(paths.data_path("scripts", "bats"))
     os.makedirs(output_dir, exist_ok=True)
 
     bat_filename = f"{nombre_perfil.lower().replace(' ', '_')}.bat"

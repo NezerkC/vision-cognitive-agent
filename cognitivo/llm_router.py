@@ -12,6 +12,8 @@ import yaml
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from gestor_modelos_locales import pull_model_if_missing
 
+from core import paths
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -20,11 +22,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("LLMRouter")
 
-CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "llm_router.yaml")
-EFFORT_LEVELS_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "effort_levels.json"
-)
-EMOTIONS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "emotions.json")
+CONFIG_PATH = str(paths.config_path("llm_router.yaml"))
+EFFORT_LEVELS_PATH = str(paths.config_path("effort_levels.json"))
+EMOTIONS_PATH = str(paths.config_path("emotions.json"))
 
 _ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Z][A-Z0-9_]*)")
 
@@ -60,9 +60,7 @@ class LLMRouter:
             logger.error(f"Failed to load router config: {e}")
         self.benchmarks = {}
         try:
-            benchmark_path = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "model_benchmarks.json"
-            )
+            benchmark_path = str(paths.config_path("model_benchmarks.json"))
             if os.path.exists(benchmark_path):
                 with open(benchmark_path, encoding="utf-8") as f:
                     self.benchmarks = json.load(f)

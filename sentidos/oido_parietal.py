@@ -7,6 +7,8 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from core import paths
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -70,9 +72,7 @@ class OidoParietal:
 
     def load_config(self):
         try:
-            config_path = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "hardware_interfaces.json"
-            )
+            config_path = str(paths.config_path("hardware_interfaces.json"))
             if os.path.exists(config_path):
                 with open(config_path, encoding="utf-8") as f:
                     cfg = json.load(f)
@@ -201,9 +201,7 @@ class OidoParietal:
                         self.load_config()
                     elif action == "reload_arranque":
                         try:
-                            arr_path = os.path.join(
-                                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "arranque.yaml"
-                            )
+                            arr_path = str(paths.config_path("arranque.yaml"))
                             if os.path.exists(arr_path):
                                 with open(arr_path, encoding="utf-8") as f:
                                     import yaml

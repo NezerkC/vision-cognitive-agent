@@ -4,11 +4,11 @@ import os
 
 from langchain_core.tools import tool
 
+from core import paths
+
 logger = logging.getLogger("SistemaEmocional")
 
-EMOTIONS_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "config", "emotions.json"
-)
+EMOTIONS_PATH = str(paths.config_path("emotions.json"))
 
 
 @tool

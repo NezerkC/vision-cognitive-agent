@@ -10,6 +10,13 @@ from collections.abc import Mapping, MutableMapping
 import yaml
 from dotenv import dotenv_values
 
+# Make project packages importable when this file is run as a script (python core/main.py).
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from core import paths  # noqa: E402
+
 # Relayed service output (progress bars, emojis) may not fit the console codec (cp1252 on Windows).
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(errors="backslashreplace")
@@ -21,9 +28,6 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 logger = logging.getLogger("Watchdog")
-
-
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def load_project_env(
@@ -40,6 +44,18 @@ def load_project_env(
                 environ.setdefault(key, value)
 
 
+def prepare_in_process_runtime() -> None:
+    """Prepare this process for the in-process orchestrator.
+
+    - Seed default config into the writable data dir (no-op in a source checkout).
+    - Anchor any remaining relative path at the writable data dir (the project root in dev).
+    - Load the user's .env from the data dir without overriding variables already set.
+    """
+    paths.ensure_seeded()
+    os.chdir(paths.data_dir())
+    load_project_env(PROJECT_ROOT, dotenv_path=paths.env_file())
+
+
 def build_child_env(
     project_root: str,
     base_env: Mapping[str, str] | None = None,
@@ -52,7 +68,7 @@ def build_child_env(
     - UTF-8 stdio: services write to pipes, which default to the locale codec (cp1252 on Windows).
     """
     env = dict(os.environ if base_env is None else base_env)
-    load_project_env(project_root, env, dotenv_path)
+    load_project_env(project_root, env, dotenv_path or paths.env_file())
     env["PYTHONPATH"] = os.pathsep.join(p for p in (project_root, env.get("PYTHONPATH")) if p)
     env["PYTHONIOENCODING"] = "utf-8"
     return env
@@ -88,7 +104,8 @@ class BrainstemWatchdog:
         self.python_executable = venv_python
 
         # Load startup configuration from config/arranque.yaml if it exists
-        arranque_path = os.path.join(project_root, "config", "arranque.yaml")
+        arranque_path = str(paths.config_path("arranque.yaml"))
+        self.health_path = str(paths.config_path(".health_status.json"))
         modos_mock = {}
         if os.path.exists(arranque_path):
             try:
@@ -215,7 +232,7 @@ class BrainstemWatchdog:
 
     async def write_health_status(self):
         """Write service health status to config/.health_status.json every 3 seconds."""
-        health_path = os.path.join(self.project_root, "config", ".health_status.json")
+        health_path = self.health_path
         while self.should_run:
             status = {}
             for name, proc in list(self.processes.items()):
@@ -303,12 +320,8 @@ async def main():
             watchdog.stop()
     else:
         # Default: Unified In-Process Hexagonal Orchestrator. Everything runs in this process, so give it what
-        # the watchdog gives its children: project packages importable, relative data paths anchored at the
-        # project root, and .env loaded.
-        if PROJECT_ROOT not in sys.path:
-            sys.path.insert(0, PROJECT_ROOT)
-        os.chdir(PROJECT_ROOT)
-        load_project_env(PROJECT_ROOT)
+        # the watchdog gives its children: seeded config, relative paths anchored at the data dir, and .env loaded.
+        prepare_in_process_runtime()
 
         from core.orchestrator import BrainstemOrchestrator
 

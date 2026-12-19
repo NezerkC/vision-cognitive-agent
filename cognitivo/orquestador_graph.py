@@ -9,6 +9,8 @@ import yaml
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, StateGraph
 
+from core import paths
+
 # Setup logger
 logger = logging.getLogger("OrquestadorGraph")
 
@@ -92,7 +94,7 @@ async def nodo_planificador(state: EstadoAgente) -> dict:
     return {"ruta_planeada": ruta, "vagones_informacion": []}
 
 
-EMOTIONS_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "emotions.json")
+EMOTIONS_PATH = str(paths.config_path("emotions.json"))
 
 
 def _get_current_emotion() -> str:
@@ -265,8 +267,7 @@ async def nodo_respuesta(state: EstadoAgente) -> dict:
 
     # Load personality configuration
     personality_prompt = "Eres Visión, un co-ingeniero autónomo de Visión OS."
-    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    pers_path = os.path.join(project_root, "config", "personalidad.yaml")
+    pers_path = str(paths.config_path("personalidad.yaml"))
 
     if os.path.exists(pers_path):
         try:
@@ -278,7 +279,7 @@ async def nodo_respuesta(state: EstadoAgente) -> dict:
 
     # Load emotional state
     emotions_str = "Neutral"
-    emotions_path = os.path.join(project_root, "config", "emotions.json")
+    emotions_path = str(paths.config_path("emotions.json"))
     if os.path.exists(emotions_path):
         try:
             with open(emotions_path, encoding="utf-8") as f:

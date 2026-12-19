@@ -14,19 +14,16 @@ from langchain_community.document_loaders import CSVLoader, PyPDFLoader, TextLoa
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from core import paths
 from memoria.lancedb_manager import BGEM3Embedder, sql_string_literal
 
 logger = logging.getLogger("CuadernosManager")
 logger.setLevel(logging.INFO)
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CUADERNOS_DIR = os.path.join(PROJECT_ROOT, "memoria_activa", "cuadernos")
+CUADERNOS_DIR = str(paths.data_path("memoria_activa", "cuadernos"))
 METADATA_FILE = os.path.join(CUADERNOS_DIR, "notebooks.json")
 SOURCES_DIR = os.path.join(CUADERNOS_DIR, "sources")
 LANCE_DB_PATH = os.path.join(CUADERNOS_DIR, "lancedb_cuadernos")
-
-os.makedirs(CUADERNOS_DIR, exist_ok=True)
-os.makedirs(SOURCES_DIR, exist_ok=True)
 
 
 def clean_web_text(text: str) -> str:
@@ -42,6 +39,9 @@ def clean_web_text(text: str) -> str:
 
 class CuadernosManager:
     def __init__(self):
+        # Created on first use, never at import time (the install dir may be read-only).
+        os.makedirs(CUADERNOS_DIR, exist_ok=True)
+        os.makedirs(SOURCES_DIR, exist_ok=True)
         self.embedder = BGEM3Embedder(force_mock=False)
         self.db = lancedb.connect(LANCE_DB_PATH)
         self._ensure_lancedb_table()

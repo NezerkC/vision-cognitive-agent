@@ -24,7 +24,7 @@ def isolated_gateway(tmp_path, monkeypatch):
     }
     arr_path.write_text(yaml.safe_dump(initial_cfg), encoding="utf-8")
 
-    monkeypatch.setattr(sp, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("VISION_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(
         sp,
         "_sensory_consent_state",

@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from langchain_community.document_loaders import CSVLoader, PyPDFLoader, TextLoader
 
 from cognitivo.cuadernos_manager import CuadernosManager
+from core import paths
 from sentidos.credenciales import guardar_credencial, leer_credenciales_enmascaradas
 from sentidos.seguridad_local import accept_local_websocket, install_local_origin_guards
 
@@ -36,16 +37,45 @@ app = FastAPI(title="Vision OS - Sistema Nervioso Periférico Gateway")
 # Only local origins (GUI, Vision Studio) may read responses or change state; see sentidos/seguridad_local.py
 install_local_origin_guards(app)
 
-# Directory configurations
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENV_PATH = os.path.join(PROJECT_ROOT, ".env")
-TEMP_UPLOAD_DIR = os.path.join(PROJECT_ROOT, "datos_crudos", "temp")
-os.makedirs(TEMP_UPLOAD_DIR, exist_ok=True)
-ARTIFACTS_DIR = os.path.join(PROJECT_ROOT, "artifacts")
-os.makedirs(ARTIFACTS_DIR, exist_ok=True)
-GUI_DIR = os.path.join(PROJECT_ROOT, "gui")
+# Directory configurations. Read-only assets come from resource_dir(); everything written lives under data_dir().
+# Nothing here touches the filesystem at import time: the install dir may be read-only (Program Files).
+GUI_DIR = str(paths.resource_dir() / "gui")
+ARTIFACTS_DIR = str(paths.data_path("artifacts"))
 
-app.mount("/artifacts", StaticFiles(directory=ARTIFACTS_DIR), name="artifacts")
+
+def _config_file(name: str) -> str:
+    """Path of a config file in the writable config dir (created on demand, never at import)."""
+    os.makedirs(paths.config_dir(), exist_ok=True)
+    return str(paths.config_path(name))
+
+
+def _env_path() -> str:
+    """The user's .env in the writable data dir."""
+    return str(paths.env_file())
+
+
+def _data_subdir(*parts: str) -> str:
+    """A directory under the writable data dir, created on demand."""
+    path = paths.data_path(*parts)
+    os.makedirs(path, exist_ok=True)
+    return str(path)
+
+
+def _workspace_root() -> str:
+    """Default workspace for file search and tree browsing (the project root in a source checkout)."""
+    return str(paths.data_dir())
+
+
+class _LazyDirStaticFiles(StaticFiles):
+    """StaticFiles whose directory is created on the first request instead of at import time."""
+
+    async def check_config(self) -> None:
+        if self.directory is not None:
+            os.makedirs(self.directory, exist_ok=True)
+        await super().check_config()
+
+
+app.mount("/artifacts", _LazyDirStaticFiles(directory=ARTIFACTS_DIR, check_dir=False), name="artifacts")
 if os.path.exists(GUI_DIR):
     app.mount("/gui", StaticFiles(directory=GUI_DIR), name="gui")
 
@@ -291,7 +321,7 @@ async def get_health():
     result = {"services": {}, "emotion": None, "memory_tier": {"hot_usage_pct": 0.0, "hot_usage_gb": 0.0}}
 
     # 1. Read watchdog health status file
-    health_path = os.path.join(PROJECT_ROOT, "config", ".health_status.json")
+    health_path = _config_file(".health_status.json")
     try:
         if os.path.exists(health_path):
             with open(health_path, encoding="utf-8") as f:
@@ -301,7 +331,7 @@ async def get_health():
         logger.error(f"Error reading health status: {e}")
 
     # 2. Read emotional state
-    emotion_path = os.path.join(PROJECT_ROOT, "config", "emotions.json")
+    emotion_path = _config_file("emotions.json")
     try:
         if os.path.exists(emotion_path):
             with open(emotion_path, encoding="utf-8") as f:
@@ -310,13 +340,13 @@ async def get_health():
         logger.error(f"Error reading emotions: {e}")
 
     # 3. Calculate hot memory tier disk usage
-    memoria_path = os.path.join(PROJECT_ROOT, "memoria_activa")
+    memoria_path = str(paths.data_path("memoria_activa"))
     try:
         hot_gb = _get_dir_size_gb(memoria_path)
         result["memory_tier"]["hot_usage_gb"] = round(hot_gb, 4)
 
         # Read tiering config for max capacity
-        tiering_path = os.path.join(PROJECT_ROOT, "config", "memory_tiering.yaml")
+        tiering_path = _config_file("memory_tiering.yaml")
         max_gb = 100.0  # default fallback
         try:
             if os.path.exists(tiering_path):
@@ -338,7 +368,7 @@ async def get_config():
     """
     Returns current LLM Router YAML configuration as JSON.
     """
-    config_path = os.path.join(PROJECT_ROOT, "config", "llm_router.yaml")
+    config_path = _config_file("llm_router.yaml")
     try:
         with open(config_path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
@@ -354,7 +384,7 @@ async def save_config(request: Request):
     llm_router.yaml, and publishes a reload_config command onto the
     system broker topic.
     """
-    config_path = os.path.join(PROJECT_ROOT, "config", "llm_router.yaml")
+    config_path = _config_file("llm_router.yaml")
     try:
         new_cfg = await request.json()
         with open(config_path, "w", encoding="utf-8") as f:
@@ -373,7 +403,7 @@ async def get_memoria():
     Connects to LanceDB, reads the memoria_fractal table and returns all stored
     memory nodes with text details and 3D spatial coordinates.
     """
-    db_path = os.path.join(PROJECT_ROOT, "memoria_activa")
+    db_path = str(paths.data_path("memoria_activa"))
     if not os.path.exists(db_path):
         return []
     try:
@@ -406,7 +436,7 @@ async def get_models_page():
 
 @app.get("/api/models")
 async def get_models_list():
-    registry_path = os.path.join(PROJECT_ROOT, "config", "model_registry.json")
+    registry_path = _config_file("model_registry.json")
     if not os.path.exists(registry_path):
         return []
     try:
@@ -419,7 +449,7 @@ async def get_models_list():
 
 @app.post("/api/models")
 async def save_new_model(request: Request):
-    registry_path = os.path.join(PROJECT_ROOT, "config", "model_registry.json")
+    registry_path = _config_file("model_registry.json")
     try:
         new_model = await request.json()
 
@@ -451,7 +481,7 @@ async def save_new_model(request: Request):
 async def get_credenciales():
     """Returns the provider credentials from .env, masked (secrets never leave the server in clear text)."""
     try:
-        return {"status": "success", "credenciales": leer_credenciales_enmascaradas(ENV_PATH)}
+        return {"status": "success", "credenciales": leer_credenciales_enmascaradas(_env_path())}
     except Exception as e:
         logger.error(f"Error reading credentials: {e}")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
@@ -464,7 +494,7 @@ async def guardar_credenciales(request: Request):
         data = await request.json()
         clave = data.get("clave", "")
         valor = data.get("valor", "")
-        guardar_credencial(ENV_PATH, clave, valor)
+        guardar_credencial(_env_path(), clave, valor)
         # Make it effective for this process; other services pick it up from .env on their next start.
         os.environ[clave] = valor
         logger.info(f"Credencial guardada: {clave}")
@@ -479,7 +509,7 @@ async def guardar_credenciales(request: Request):
 @app.get("/api/config/modelos")
 async def get_config_modelos():
     """Returns the model configuration (strategies block) from llm_router.yaml."""
-    config_path = os.path.join(PROJECT_ROOT, "config", "llm_router.yaml")
+    config_path = _config_file("llm_router.yaml")
     try:
         with open(config_path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
@@ -496,7 +526,7 @@ async def get_config_modelos():
 @app.post("/api/config/modelos")
 async def save_config_modelos(request: Request):
     """Writes updated model config to llm_router.yaml and triggers hot reload."""
-    config_path = os.path.join(PROJECT_ROOT, "config", "llm_router.yaml")
+    config_path = _config_file("llm_router.yaml")
     try:
         updates = await request.json()
 
@@ -526,7 +556,7 @@ async def save_config_modelos(request: Request):
 @app.get("/api/config/modulos")
 async def get_config_modulos():
     """Returns module configuration (hardware toggles, profiles, etc.)."""
-    modulos_path = os.path.join(PROJECT_ROOT, "config", "modulos.yaml")
+    modulos_path = _config_file("modulos.yaml")
     defaults = {
         "oido": {"activo": True, "pausado": False},
         "vision": {"frecuencia_captura_seg": 5.0},
@@ -546,7 +576,7 @@ async def get_config_modulos():
 @app.post("/api/config/modulos")
 async def save_config_modulos(request: Request):
     """Saves module configuration to config/modulos.yaml."""
-    modulos_path = os.path.join(PROJECT_ROOT, "config", "modulos.yaml")
+    modulos_path = _config_file("modulos.yaml")
     try:
         mod_cfg = await request.json()
         with open(modulos_path, "w", encoding="utf-8") as f:
@@ -638,7 +668,7 @@ async def list_cameras():
 @app.get("/api/config/hardware")
 async def get_config_hardware():
     """Returns the content of config/hardware_interfaces.json."""
-    hw_path = os.path.join(PROJECT_ROOT, "config", "hardware_interfaces.json")
+    hw_path = _config_file("hardware_interfaces.json")
     defaults = {
         "vision_activa": {
             "interval_seconds": 5,
@@ -678,7 +708,7 @@ async def get_config_hardware():
 @app.post("/api/config/hardware")
 async def save_config_hardware(request: Request):
     """Saves hardware configuration to config/hardware_interfaces.json."""
-    hw_path = os.path.join(PROJECT_ROOT, "config", "hardware_interfaces.json")
+    hw_path = _config_file("hardware_interfaces.json")
     try:
         cfg = await request.json()
         with open(hw_path, "w", encoding="utf-8") as f:
@@ -692,7 +722,7 @@ async def save_config_hardware(request: Request):
 @app.get("/api/config/arranque")
 async def get_config_arranque():
     """Returns the content of config/arranque.yaml."""
-    arr_path = os.path.join(PROJECT_ROOT, "config", "arranque.yaml")
+    arr_path = _config_file("arranque.yaml")
     defaults = {
         "modos_mock": {
             "vision_parietal": False,
@@ -717,7 +747,7 @@ async def get_config_arranque():
 @app.post("/api/config/arranque")
 async def save_config_arranque(request: Request):
     """Saves startup configuration to config/arranque.yaml."""
-    arr_path = os.path.join(PROJECT_ROOT, "config", "arranque.yaml")
+    arr_path = _config_file("arranque.yaml")
     try:
         cfg = await request.json()
         with open(arr_path, "w", encoding="utf-8") as f:
@@ -759,7 +789,7 @@ _sensory_consent_state: dict[str, str] = {sense: "pending" for sense in PERIPHER
 
 
 def _load_arranque_config() -> tuple[str, dict]:
-    arr_path = os.path.join(PROJECT_ROOT, "config", "arranque.yaml")
+    arr_path = _config_file("arranque.yaml")
     defaults = {
         "modos_mock": {
             "vision_parietal": False,
@@ -967,7 +997,7 @@ async def solicitar_permiso_sentidos(request: Request):
 
 def get_vision_model_details():
     try:
-        yaml_path = os.path.join(PROJECT_ROOT, "config", "llm_router.yaml")
+        yaml_path = _config_file("llm_router.yaml")
         with open(yaml_path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
         strategy = cfg.get("routing_strategy", "hibrido_api")
@@ -1296,7 +1326,8 @@ async def search_files(q: str = ""):
     ignore_folders = {".git", ".venv", "node_modules", ".atl", ".opencode", "__pycache__"}
 
     count = 0
-    for root, dirs, files in os.walk(PROJECT_ROOT):
+    workspace_root = _workspace_root()
+    for root, dirs, files in os.walk(workspace_root):
         dirs[:] = [d for d in dirs if d not in ignore_folders]
         for file in files:
             if query in file.lower():
@@ -1305,7 +1336,7 @@ async def search_files(q: str = ""):
                     size = os.path.getsize(full_path)
                 except Exception:
                     size = 0
-                relative_path = os.path.relpath(full_path, PROJECT_ROOT)
+                relative_path = os.path.relpath(full_path, workspace_root)
                 results.append(
                     {
                         "nombre": file,
@@ -1350,7 +1381,7 @@ async def upload_sensorial(file: UploadFile = File(...)):
     filename = file.filename
     # Prevent path traversal
     safe_filename = os.path.basename(filename)
-    dest_path = os.path.join(TEMP_UPLOAD_DIR, safe_filename)
+    dest_path = os.path.join(_data_subdir("datos_crudos", "temp"), safe_filename)
 
     logger.info(f"Uploading file: {safe_filename} to {dest_path}")
     try:
@@ -1442,7 +1473,7 @@ async def periodic_telemetry_loop():
 
                 # 2. Emotion state
                 emotion = None
-                emotion_path = os.path.join(PROJECT_ROOT, "config", "emotions.json")
+                emotion_path = _config_file("emotions.json")
                 if os.path.exists(emotion_path):
                     try:
                         with open(emotion_path, encoding="utf-8") as f:
@@ -1452,7 +1483,7 @@ async def periodic_telemetry_loop():
 
                 # 3. 4D Memory Radar Nodes
                 memory_nodes = []
-                mem_path = os.path.join(PROJECT_ROOT, "memoria_activa")
+                mem_path = str(paths.data_path("memoria_activa"))
                 if os.path.exists(mem_path):
                     try:
                         db = lancedb.connect(mem_path)
@@ -1628,9 +1659,9 @@ def build_dir_tree(dir_path: str, max_depth: int = 3, current_depth: int = 0) ->
 
 @app.get("/api/workspace/tree")
 async def api_workspace_tree(path: str | None = None):
-    target_path = path or PROJECT_ROOT
+    target_path = path or _workspace_root()
     if not os.path.exists(target_path):
-        target_path = PROJECT_ROOT
+        target_path = _workspace_root()
     tree = build_dir_tree(target_path)
     return {
         "status": "success",
@@ -1648,7 +1679,7 @@ async def api_workspace_clone_git(request: Request):
         raise HTTPException(status_code=400, detail="repo_url es obligatorio")
 
     folder_name = repo_url.rstrip("/").split("/")[-1].replace(".git", "")
-    target_dir = os.path.join(PROJECT_ROOT, "datos_crudos", folder_name)
+    target_dir = os.path.join(_data_subdir("datos_crudos"), folder_name)
     os.makedirs(os.path.dirname(target_dir), exist_ok=True)
 
     try:

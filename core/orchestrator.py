@@ -21,6 +21,7 @@ from cognitivo.ejecutor_izquierdo import EjecutorIzquierdo
 from cognitivo.llm_router import LLMRouter
 from cognitivo.protocolo_intriga import ProtocoloIntriga
 from cognitivo.web_search import WebSearchDaemon
+from core import paths
 from core.adapters.event_bus_inmemory import AsyncInMemoryEventBus
 from core.adapters.event_bus_tcp_bridge import TCPEventBusBridge
 from core.amigdala import Amigdala
@@ -66,7 +67,7 @@ class BrainstemOrchestrator:
 
         # Load startup settings
         self.modos_mock: dict[str, bool] = {}
-        arranque_path = os.path.join(self.project_root, "config", "arranque.yaml")
+        arranque_path = str(paths.config_path("arranque.yaml"))
         if os.path.exists(arranque_path):
             try:
                 with open(arranque_path, encoding="utf-8") as f:

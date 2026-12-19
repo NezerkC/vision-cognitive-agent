@@ -10,6 +10,8 @@ import time
 import mss
 from PIL import Image, ImageChops, ImageStat
 
+from core import paths
+
 # Attempt to load OpenCV
 cv2 = None
 try:
@@ -25,9 +27,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("VisionParietal")
 
-CONFIG_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "hardware_interfaces.json"
-)
+CONFIG_PATH = str(paths.config_path("hardware_interfaces.json"))
 
 
 class VisionParietal:
@@ -193,9 +193,7 @@ class VisionParietal:
                         self.load_config()
                     elif action == "reload_arranque":
                         try:
-                            arr_path = os.path.join(
-                                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "arranque.yaml"
-                            )
+                            arr_path = str(paths.config_path("arranque.yaml"))
                             if os.path.exists(arr_path):
                                 with open(arr_path, encoding="utf-8") as f:
                                     import yaml
