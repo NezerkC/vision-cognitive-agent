@@ -3,6 +3,7 @@ import { Panel, Group, useDefaultLayout } from "react-resizable-panels";
 import { useSettingsStore } from './stores/useSettingsStore';
 import SettingsModal from './components/Settings/SettingsModal';
 import ToastContainer from './components/Notifications/ToastContainer';
+import SensoryConsentModal from './components/UI/SensoryConsentModal';
 import TitleBar from './components/Layout/TitleBar';
 import ActivityBar from './components/Layout/ActivityBar';
 import StatusBar from './components/Layout/StatusBar';
@@ -99,6 +100,7 @@ export default function App() {
         onClose={() => setSettingsOpen(false)} 
       />
 
+      <SensoryConsentModal />
       <ToastContainer />
     </div>
   );
