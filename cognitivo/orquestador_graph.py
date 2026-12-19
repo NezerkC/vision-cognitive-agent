@@ -126,7 +126,7 @@ async def nodo_memoria(state: EstadoAgente, config: RunnableConfig) -> dict:
         }
 
     # Injected by the caller (LLMRouter.perform_memory_search). Importing a router global here does not work:
-    # llm_router runs as __main__, so `import llm_router` would load a second module copy whose global is None.
+    # llm_router runs as __main__, so `import cognitivo.llm_router` would load a second copy whose global is None.
     memory_search = (config or {}).get("configurable", {}).get("memory_search")
 
     if memory_search is not None:
@@ -170,8 +170,8 @@ async def nodo_herramientas(state: EstadoAgente) -> dict:
             "ruta_planeada": nueva_ruta,
         }
 
-    from llm_router import enrutar_peticion
-    from skills.sistema_emocional import actualizar_emocion
+    from cognitivo.llm_router import enrutar_peticion
+    from cognitivo.skills.sistema_emocional import actualizar_emocion
 
     extraction_prompt = (
         "Analiza el mensaje del usuario y extrae los parámetros para actualizar la emoción del sistema.\n"
@@ -240,7 +240,7 @@ async def nodo_web(state: EstadoAgente) -> dict:
         }
 
     try:
-        from skills.websearch_tool import buscar_en_web_func
+        from cognitivo.skills.websearch_tool import buscar_en_web_func
 
         results_json = await buscar_en_web_func(query=input_usuario, max_results=5)
         import json
@@ -301,7 +301,7 @@ async def nodo_respuesta(state: EstadoAgente) -> dict:
     if mock:
         return {"respuesta_final": f"Mock response for: {input_usuario} [State: {emotions_str}]"}
 
-    from llm_router import enrutar_peticion
+    from cognitivo.llm_router import enrutar_peticion
 
     synthesis_prompt = (
         f"{personality_prompt}\n\n"

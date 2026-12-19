@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vision-cognitive-agent"
 version = "0.1.0"
-description = "Autonomous cognitive architecture using LiteLLM, LanceDB, LangGraph, and FastAPI"
+description = "Autonomous cognitive architecture using LanceDB, LangGraph, FastAPI and OpenAI-compatible LLMs"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "litellm>=1.40.0",
+    "openai>=2.0.0",
     "lancedb>=0.10.0",
     "langgraph>=0.2.0",
     "langchain-community>=0.3.0",

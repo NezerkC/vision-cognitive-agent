@@ -10,7 +10,6 @@ import time
 
 import httpx
 import lancedb
-import litellm
 import uvicorn
 import yaml
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
@@ -18,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_community.document_loaders import CSVLoader, PyPDFLoader, TextLoader
 
+from cognitivo import llm_client
 from cognitivo.cuadernos_manager import CuadernosManager
 from core import paths
 from sentidos.credenciales import guardar_credencial, leer_credenciales_enmascaradas
@@ -1004,8 +1004,7 @@ def get_vision_model_details():
         model_cfg = cfg.get("strategies", {}).get(strategy, {}).get("esfuerzo_medio", {})
         model_name = model_cfg.get("model", "openrouter/google/gemini-2.5-flash:free")
         api_base = model_cfg.get("api_base")
-        api_key_env = model_cfg.get("api_key")
-        api_key = os.environ.get(api_key_env, api_key_env) if api_key_env else None
+        api_key = llm_client.resolve_api_key(model_cfg.get("api_key"))
         return model_name, api_base, api_key
     except Exception:
         return (
@@ -1066,14 +1065,10 @@ async def api_memoria_aprender(file: UploadFile = File(...), description: str = 
             ]
 
             # Call vision LLM
-            kwargs = {}
-            if api_base:
-                kwargs["api_base"] = api_base
-            if api_key:
-                kwargs["api_key"] = api_key
-
             logger.info(f"Calling vision model '{model_name}' to describe image...")
-            response = await litellm.acompletion(model=model_name, messages=messages, timeout=30.0, **kwargs)
+            response = await llm_client.get_llm_client().complete(
+                model_name, messages, api_base=api_base, api_key=api_key, timeout=30.0
+            )
             text_content = response.choices[0].message.content
             logger.info("Successfully generated image description.")
 

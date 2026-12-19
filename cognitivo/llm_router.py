@@ -2,16 +2,13 @@ import asyncio
 import json
 import logging
 import os
-import re
 import sys
 
-import litellm
 import yaml
 
-# Add local path for imports
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from gestor_modelos_locales import pull_model_if_missing
-
+from cognitivo import llm_client
+from cognitivo.gestor_modelos_locales import pull_model_if_missing
+from cognitivo.llm_client import ChatCompletionPort, resolve_api_key
 from core import paths
 
 # Configure logging
@@ -26,27 +23,14 @@ CONFIG_PATH = str(paths.config_path("llm_router.yaml"))
 EFFORT_LEVELS_PATH = str(paths.config_path("effort_levels.json"))
 EMOTIONS_PATH = str(paths.config_path("emotions.json"))
 
-_ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Z][A-Z0-9_]*)")
-
-
-def resolve_api_key(value: str | None) -> str | None:
-    """Resolve a model's `api_key` config value.
-
-    Accepts an env var reference (`${OPENROUTER_API_KEY}` or `OPENROUTER_API_KEY`) or, discouraged, a raw key.
-    An unresolved reference returns None so the placeholder text is never sent as a key.
-    """
-    if not value:
-        return None
-    match = _ENV_REFERENCE.fullmatch(value)
-    if match:
-        return os.environ.get(match.group(1) or match.group(2)) or None
-    return value
+__all__ = ["LLMRouter", "enrutar_peticion", "resolve_api_key"]
 
 
 class LLMRouter:
-    def __init__(self, host: str = "127.0.0.1", port: int = 5000):
+    def __init__(self, host: str = "127.0.0.1", port: int = 5000, llm: ChatCompletionPort | None = None):
         self.host = host
         self.port = port
+        self._llm = llm
         self.config = {}
         self.pending_searches = {}  # request_id -> asyncio.Future
         self.load_config()
@@ -67,6 +51,10 @@ class LLMRouter:
                 logger.info(f"Loaded {len(self.benchmarks)} model benchmarks.")
         except Exception as e:
             logger.warning(f"Could not load model benchmarks: {e}")
+
+    @property
+    def llm(self) -> ChatCompletionPort:
+        return self._llm or llm_client.get_llm_client()
 
     def get_model_config(self, effort: str) -> dict:
         strategy = self.config.get("routing_strategy")
@@ -139,7 +127,7 @@ class LLMRouter:
         )
 
         try:
-            # Configure API base if provided (e.g. for LM Studio local models)
+            # API base/key overrides from config (e.g. LM Studio's local server)
             kwargs = {}
             if api_base:
                 kwargs["api_base"] = api_base
@@ -174,9 +162,9 @@ class LLMRouter:
             else:
                 logger.info(f"Timeout configured as {timeout_segundos}s for cloud model {model_name}.")
 
-            response = await litellm.acompletion(
-                model=model_name,
-                messages=[{"role": "user", "content": prompt}],
+            response = await self.llm.complete(
+                model_name,
+                [{"role": "user", "content": prompt}],
                 timeout=timeout_segundos,
                 temperature=temp,
                 max_tokens=max_tokens,
@@ -201,9 +189,9 @@ class LLMRouter:
                 if or_key:
                     try:
                         logger.info("Calling OpenRouter fallback: google/gemini-2.5-flash:free")
-                        response = await litellm.acompletion(
-                            model="openrouter/google/gemini-2.5-flash:free",
-                            messages=[{"role": "user", "content": prompt}],
+                        response = await self.llm.complete(
+                            "openrouter/google/gemini-2.5-flash:free",
+                            [{"role": "user", "content": prompt}],
                             timeout=20.0,
                             temperature=temp,
                             max_tokens=max_tokens,
@@ -333,7 +321,7 @@ class LLMRouter:
             await self.publish_log(writer, "🤖 [Lóbulo Frontal] Procesando petición en Tren de Información (Grafo)...")
 
             # Execute StateGraph from orquestador_graph
-            from orquestador_graph import ejecutar_orquestador_graph
+            from cognitivo.orquestador_graph import ejecutar_orquestador_graph
 
             response_text = await ejecutar_orquestador_graph(
                 prompt, request_id, mock, memory_search=self.perform_memory_search
