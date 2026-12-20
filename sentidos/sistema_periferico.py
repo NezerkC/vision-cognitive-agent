@@ -20,6 +20,8 @@ from langchain_community.document_loaders import CSVLoader, PyPDFLoader, TextLoa
 from cognitivo import llm_client
 from cognitivo.cuadernos_manager import CuadernosManager
 from core import paths
+from core.adapters.posterior_store import JsonPosteriorStore
+from core.domain.basal_ganglia import summarize
 from core.homeostasis import get_default_homeostat
 from sentidos.credenciales import guardar_credencial, leer_credenciales_enmascaradas
 from sentidos.seguridad_local import accept_local_websocket, install_local_origin_guards
@@ -322,6 +324,15 @@ def _homeostasis_snapshot() -> tuple[dict | None, dict | None]:
         return None, None
 
 
+def _basal_ganglia_summary() -> dict | None:
+    """Learned posteriors as last persisted by the router (any process); None when nothing is learned."""
+    try:
+        return summarize(JsonPosteriorStore().load()) or None
+    except Exception as e:
+        logger.error(f"Error reading basal ganglia store: {e}")
+        return None
+
+
 @app.get("/api/health")
 async def get_health():
     """
@@ -329,6 +340,7 @@ async def get_health():
       - Service process status (from watchdog .health_status.json)
       - Affective state derived from homeostasis (legacy {estado, intensidad} shape) plus the full
         interoceptive signals and regulation under "homeostasis"
+      - Learned model selection under "basal_ganglia" ({task_type: {arm: {mean, pulls}}} or null)
       - Memory tier storage usage (from memoria_activa/ size × config)
     """
     result = {"services": {}, "emotion": None, "memory_tier": {"hot_usage_pct": 0.0, "hot_usage_gb": 0.0}}
@@ -345,6 +357,7 @@ async def get_health():
 
     # 2. Affective state = readout of homeostasis (config/emotions.json is no longer the source of truth)
     result["emotion"], result["homeostasis"] = _homeostasis_snapshot()
+    result["basal_ganglia"] = _basal_ganglia_summary()
 
     # 3. Calculate hot memory tier disk usage
     memoria_path = str(paths.data_path("memoria_activa"))

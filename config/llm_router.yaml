@@ -67,3 +67,15 @@ strategies:
 #     esfuerzo_medio: [esfuerzo_bajo, esfuerzo_medio]
 #     esfuerzo_alto: [esfuerzo_bajo, esfuerzo_medio, esfuerzo_alto]
 #   default: [esfuerzo_bajo, esfuerzo_medio]
+# Optional basal ganglia (docs/neuromimetic_harness.md, section 4): a Thompson-sampling bandit learns,
+# per task type (<effort>:<chat|code|long>), which admissible entry to try first. With a cascade ladder
+# for the effort it picks the starting rung; otherwise it picks among `arms[effort]` and the requested
+# entry stays the fallback. Posteriors persist in <data dir>/basal_ganglia.json. Absent/disabled = as before.
+# basal_ganglia:
+#   enabled: true
+#   arms:
+#     esfuerzo_medio: [esfuerzo_bajo, esfuerzo_medio]
+#   prior: [1.0, 1.0]        # Beta(alpha, beta) for unseen arms
+#   decay: 0.98              # discount towards the prior per update (~50 outcomes of memory per arm)
+#   persist_every: 5         # write the store every N outcomes
+#   reward: {latency_slo_s: 15, w_success: 0.2, w_latency: 0.3, w_confidence: 0.5}

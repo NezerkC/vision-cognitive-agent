@@ -12,8 +12,10 @@ from cognitivo.gestor_modelos_locales import pull_model_if_missing
 from cognitivo.llm_client import ChatCompletionPort, resolve_api_key
 from core import paths
 from core.adapters.confidence import DefaultConfidenceScorer
+from core.basal_ganglia import BasalGanglia
 from core.cascade import run_cascade
-from core.domain.cascade import CascadeResult, Rung
+from core.domain.basal_ganglia import classify_task
+from core.domain.cascade import CascadeResult, Outcome, Rung
 from core.domain.context_budget import fit_messages
 from core.domain.homeostasis import Setpoints, local_skip_reason
 from core.homeostasis import Homeostat, get_default_homeostat
@@ -61,12 +63,14 @@ class LLMRouter:
         llm: ChatCompletionPort | None = None,
         homeostat: Homeostat | None = None,
         confidence: ConfidenceScorer | None = None,
+        basal_ganglia: BasalGanglia | None = None,
     ):
         self.host = host
         self.port = port
         self._llm = llm
         self.homeostat = homeostat or get_default_homeostat()
         self.confidence = confidence or DefaultConfidenceScorer()
+        self.basal_ganglia = basal_ganglia  # built lazily from config when `basal_ganglia.enabled`
         self.last_cascade: CascadeResult | None = None  # cheap to inspect: rung trail of the last cascade
         self.config = {}
         self.pending_searches = {}  # request_id -> asyncio.Future
@@ -116,10 +120,53 @@ class LLMRouter:
         """
         cascade_cfg = (self.config or {}).get("cascade") or {}
         ladder = (cascade_cfg.get("ladders") or {}).get(effort) or cascade_cfg.get("default")
+        bandit = None if mock else self._bandit()
+        task = classify_task(effort, prompt) if bandit else None
         if ladder and not mock:
             threshold = float(cascade_cfg.get("confidence_threshold", _DEFAULT_CONFIDENCE_THRESHOLD))
-            return await self._call_cascade(list(ladder), threshold, prompt)
+            return await self._call_cascade(list(ladder), threshold, prompt, task)
+        arms = ((self.config.get("basal_ganglia") or {}).get("arms") or {}).get(effort) if bandit else None
+        if arms:
+            return await self._call_learned(task, effort, list(arms), prompt)
         text, model, _ = await self._call_entry(effort, prompt, mock)
+        return text, model
+
+    def _bandit(self) -> BasalGanglia | None:
+        """The basal ganglia when `basal_ganglia.enabled` is set in config; ``None`` keeps legacy routing."""
+        cfg = (self.config or {}).get("basal_ganglia") or {}
+        if not cfg.get("enabled"):
+            return None
+        if self.basal_ganglia is None:
+            self.basal_ganglia = BasalGanglia.from_config(cfg)
+        return self.basal_ganglia
+
+    def _observe(self, task: str, arm: str, success: bool, latency_s=None, confidence=None) -> None:
+        value = self.basal_ganglia.observe(task, arm, success, latency_s, confidence)
+        logger.info(f"Basal ganglia: {task} -> {arm} reward {value:.2f}")
+
+    def _own_model(self, entry: str, model: str | None) -> bool:
+        """An arm only earns credit when its own model answered, not its fallback chain."""
+        return model == (self.get_model_config(entry) or {}).get("model")
+
+    async def _call_learned(self, task: str, effort: str, arms: list[str], prompt: str) -> tuple[str, str]:
+        """Let the bandit pick which admissible entry to try first; the requested entry stays the fallback."""
+        chosen = self.basal_ganglia.choose(task, tuple(self._rung(e) for e in arms), self.homeostat.regulate())
+        if chosen is None:
+            text, model, _ = await self._call_entry(effort, prompt, False)
+            return text, model
+        logger.info(f"Basal ganglia chose '{chosen.name}' for {task}")
+        started = time.monotonic()
+        try:
+            text, model, response = await self._call_entry(chosen.name, prompt, False)
+        except Exception:
+            self._observe(task, chosen.name, False)
+            if chosen.name == effort:
+                raise
+            text, model, _ = await self._call_entry(effort, prompt, False)
+            return text, model
+        own = self._own_model(chosen.name, model)
+        confidence = self.confidence.score(response) if own else None
+        self._observe(task, chosen.name, own, time.monotonic() - started, confidence)
         return text, model
 
     def _rung(self, effort: str) -> Rung:
@@ -127,14 +174,34 @@ class LLMRouter:
         local = _is_local(cfg.get("model") or "", cfg.get("api_base"))
         return Rung(effort, local=local, memory_gb=_as_gb(cfg.get("memory_gb")))
 
-    async def _call_cascade(self, ladder: list[str], threshold: float, prompt: str) -> tuple[str, str]:
+    async def _call_cascade(
+        self, ladder: list[str], threshold: float, prompt: str, task: str | None = None
+    ) -> tuple[str, str]:
+        """With ``task`` the basal ganglia picks the starting rung; cheaper rungs below it are not tried."""
+        latencies: dict[str, float] = {}
+
         async def ask(rung: Rung):
-            return await self._call_entry(rung.name, prompt, False)
+            started = time.monotonic()
+            answer = await self._call_entry(rung.name, prompt, False)
+            latencies[rung.name] = time.monotonic() - started
+            return answer
 
         regulation = self.homeostat.regulate()
-        result = await run_cascade(
-            tuple(self._rung(e) for e in ladder), threshold, regulation, ask, self.confidence.score
-        )
+        rungs = tuple(self._rung(e) for e in ladder)
+        chosen = self.basal_ganglia.choose(task, rungs, regulation) if task else None
+        if chosen is not None:
+            logger.info(f"Basal ganglia starts the cascade at '{chosen.name}' for {task}")
+            rungs = rungs[rungs.index(chosen) :]
+        try:
+            result = await run_cascade(rungs, threshold, regulation, ask, self.confidence.score)
+        except Exception:
+            if chosen is not None:
+                self._observe(task, chosen.name, False)
+            raise
+        if chosen is not None:
+            first = next(a for a in result.trail if a.rung == chosen.name)
+            own = first.outcome is Outcome.ANSWERED and self._own_model(chosen.name, first.model)
+            self._observe(task, chosen.name, own, latencies.get(chosen.name), first.confidence if own else None)
         self.last_cascade = result
         steps = " -> ".join(
             f"{a.rung}({a.outcome.value}{'' if a.confidence is None else f' {a.confidence:.2f}'})" for a in result.trail

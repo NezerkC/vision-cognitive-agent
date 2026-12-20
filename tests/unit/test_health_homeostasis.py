@@ -47,3 +47,30 @@ async def test_health_survives_a_broken_homeostat(monkeypatch, tmp_path):
 
     assert result["emotion"] is None
     assert result["homeostasis"] is None
+
+
+@pytest.mark.unit
+async def test_health_exposes_persisted_basal_ganglia_posteriors(monkeypatch, tmp_path):
+    import sentidos.sistema_periferico as gateway
+    from core.adapters.posterior_store import JsonPosteriorStore
+    from core.domain.basal_ganglia import Posterior
+
+    monkeypatch.setenv("VISION_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(gateway, "_config_file", lambda name: str(tmp_path / name))
+    JsonPosteriorStore().save({"esfuerzo_bajo:chat": {"esfuerzo_bajo": Posterior(3.0, 1.0, pulls=2)}})
+
+    result = await gateway.get_health()
+
+    assert result["basal_ganglia"] == {"esfuerzo_bajo:chat": {"esfuerzo_bajo": {"mean": 0.75, "pulls": 2}}}
+
+
+@pytest.mark.unit
+async def test_health_basal_ganglia_is_none_without_a_store(monkeypatch, tmp_path):
+    import sentidos.sistema_periferico as gateway
+
+    monkeypatch.setenv("VISION_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(gateway, "_config_file", lambda name: str(tmp_path / name))
+
+    result = await gateway.get_health()
+
+    assert result["basal_ganglia"] is None

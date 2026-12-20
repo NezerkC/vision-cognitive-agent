@@ -307,3 +307,115 @@ async def test_context_budget_trims_oldest_history_once(monkeypatch, caplog):
 
     assert llm.messages[0] == [history[0], history[2]]
     assert sum("Context budget" in r.getMessage() for r in caplog.records) == 1
+
+
+# ---------------------------------------------------------------------------
+# Basal ganglia: learned choice of the first entry/rung per task type.
+# ---------------------------------------------------------------------------
+import random  # noqa: E402
+
+from core.basal_ganglia import BasalGanglia  # noqa: E402
+from core.domain.basal_ganglia import Posterior  # noqa: E402
+
+
+class _TableStore:
+    def __init__(self, table=None):
+        self.table = table or {}
+        self.saves = 0
+
+    def load(self):
+        return {task: dict(arms) for task, arms in self.table.items()}
+
+    def save(self, table):
+        self.saves += 1
+        self.table = {task: dict(arms) for task, arms in table.items()}
+
+
+_FAVOR_SMALL = {"large:chat": {"small": Posterior(200.0, 1.0), "large": Posterior(1.0, 200.0)}}
+_FAVOR_LARGE = {"large:chat": {"small": Posterior(1.0, 200.0), "large": Posterior(200.0, 1.0)}}
+
+
+def _learned_router(monkeypatch, llm, table, bg_cfg=None, cascade=None, free_commit_gb=32.0, small=_SMALL):
+    router, telemetry, _ = _router(monkeypatch, free_commit_gb, llm)
+    bg = BasalGanglia(_TableStore(table), rng=random.Random(0), persist_every=1)
+    router.basal_ganglia = bg
+    cfg = {"enabled": True, "arms": {"large": ["small", "large"]}} if bg_cfg is None else bg_cfg
+    router.config = {"models": {"small": small, "large": _LARGE}, "cascade": cascade, "basal_ganglia": cfg}
+    return router, bg
+
+
+@pytest.mark.unit
+async def test_disabled_basal_ganglia_keeps_the_single_requested_entry(monkeypatch):
+    llm = _ScriptedLLM({})
+    router, bg = _learned_router(
+        monkeypatch, llm, _FAVOR_SMALL, bg_cfg={"enabled": False, "arms": {"large": ["small"]}}
+    )
+
+    _, model = await router.call_llm("large", "hi")
+
+    assert model == "openai/large"
+    assert llm.calls == ["openai/large"]
+    assert bg.store.saves == 0
+    assert bg.summary()["large:chat"]["small"]["pulls"] == 0
+
+
+@pytest.mark.unit
+async def test_basal_ganglia_tries_the_learned_entry_first_and_learns(monkeypatch):
+    llm = _ScriptedLLM({"openai/small": "Paris."})
+    router, bg = _learned_router(monkeypatch, llm, _FAVOR_SMALL)
+
+    text, model = await router.call_llm("large", "hi")
+
+    assert (text, model) == ("Paris.", "openai/small")
+    assert llm.calls == ["openai/small"]
+    assert bg.summary()["large:chat"]["small"]["pulls"] == 1
+    assert bg.store.saves == 1
+
+
+@pytest.mark.unit
+async def test_failed_learned_entry_falls_back_to_the_requested_one_and_scores_zero(monkeypatch):
+    llm = _ScriptedLLM({"openai/large": "Paris."}, fail_models={"openai/small"})
+    router, bg = _learned_router(monkeypatch, llm, _FAVOR_SMALL)
+
+    _, model = await router.call_llm("large", "hi")
+
+    assert model == "openai/large"
+    assert llm.calls == ["openai/small", "openai/large"]
+    small = bg.store.table["large:chat"]["small"]
+    decay = bg.config.decay
+    assert (small.alpha, small.beta) == pytest.approx((1.0 + decay * 199.0 + 0.0, 1.0 + decay * 0.0 + 1.0))
+
+
+@pytest.mark.unit
+async def test_router_never_picks_a_vetoed_local_arm(monkeypatch):
+    llm = _ScriptedLLM({})
+    local_small = {"model": "ollama/small:3b", "api_base": "http://localhost:11434", "fallback": None, "memory_gb": 9.0}
+    router, _ = _learned_router(monkeypatch, llm, _FAVOR_SMALL, free_commit_gb=6.0, small=local_small)
+
+    _, model = await router.call_llm("large", "hi")
+
+    assert llm.calls == ["openai/large"]
+
+
+@pytest.mark.unit
+async def test_basal_ganglia_chooses_the_starting_rung_of_a_cascade(monkeypatch):
+    llm = _ScriptedLLM({"openai/small": "Paris.", "openai/large": "Paris."})
+    router, bg = _learned_router(monkeypatch, llm, _FAVOR_LARGE, bg_cfg={"enabled": True}, cascade=_CASCADE)
+
+    _, model = await router.call_llm("large", "hi")
+
+    assert llm.calls == ["openai/large"]
+    assert [a.rung for a in router.last_cascade.trail] == ["large"]
+    assert bg.summary()["large:chat"]["large"]["pulls"] == 1
+
+
+@pytest.mark.unit
+async def test_mock_calls_bypass_the_basal_ganglia(monkeypatch):
+    llm = _ScriptedLLM({})
+    router, bg = _learned_router(monkeypatch, llm, _FAVOR_SMALL)
+
+    _, model = await router.call_llm("large", "hi", mock=True)
+
+    assert model == "openai/large"
+    assert llm.calls == []
+    assert bg.store.saves == 0

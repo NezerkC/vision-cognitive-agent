@@ -30,7 +30,7 @@ the router silently fell back to the cloud.
 | 1 | Interoception | insula | 1 | **Implemented** |
 | 2 | Homeostasis | hypothalamus | 1 | **Implemented** |
 | 3 | Surprise-driven model cascade | prediction error | 2 | **Implemented** |
-| 4 | Learned model/tool selection | basal ganglia | 2 | Planned |
+| 4 | Learned model/tool selection | basal ganglia | 2 | **Implemented** (models) |
 | 5 | Salience-based context budget | thalamus | 3 | Planned |
 | 6 | Sleep consolidation | hippocampus | 3 | Planned |
 | 7 | Skill library | cerebellum | 4 | Planned |
@@ -125,15 +125,56 @@ the router silently fell back to the cloud.
   is still reported under the rung's name (the model id is exact). Cost reduction on an eval set is
   not measured yet. Telemetry stores latency/success/tokens, not confidence.
 
-## 4. Basal ganglia: learned model/tool selection (Phase 2)
+## 4. Basal ganglia: learned model selection (implemented)
 
 - **Problem.** `strategies` in `config/llm_router.yaml` are static; `config/model_benchmarks.json`
-  only tunes timeouts.
-- **Mechanism.** Thompson-sampling bandit per (task type, model): Beta(success, failure) posteriors
-  updated from telemetry outcomes (success, latency within SLO, user feedback). Pure domain
-  `choose(arms, rng)`; persistence adapter under `paths.data_path()`.
-- **Acceptance.** With a seeded RNG and a simulated environment, regret converges; homeostasis vetoes
-  are applied before sampling (an inadmissible arm is never chosen).
+  only tunes timeouts. Nothing learns which entry actually works for which kind of request.
+- **Mechanism.** Thompson-sampling bandit per (task type, arm) in `core/domain/basal_ganglia.py`;
+  arms are router entries (`Arm` = cascade `Rung`: name, local, memory_gb). Rules:
+  - posteriors are Beta(alpha, beta), prior Beta(1, 1) (`prior`); unseen arms use the prior;
+  - `choose(arms, posteriors, rng, regulation)` first drops arms homeostasis vetoes
+    (`local_skip_reason`), then draws one sample per admissible arm; the highest draw wins (ties go to
+    the earlier, cheaper arm); no admissible arm -> `None` and the router routes as before;
+  - `update(posterior, reward, config)` discounts old evidence towards the prior
+    (`x = prior + decay * (x - prior)`, default `decay` 0.98, so ~50 outcomes of memory per arm),
+    then adds the fractional reward (`alpha += r`, `beta += 1 - r`); rewards are clamped to [0, 1],
+    NaN counts as 0. The discount is applied only to the arm that was played;
+  - the RNG is injected (`random.Random`), so seeded runs are deterministic.
+- **Reward.** `reward(success, latency_s, confidence, weights)`: failure (or an answer that came from
+  the arm's fallback chain, not its own model) is 0. Otherwise a renormalized weighted mean of success
+  (1.0, `w_success` 0.2), latency score (1 within `latency_slo_s` 15 s, else `slo / latency`;
+  `w_latency` 0.3) and confidence from the `ConfidenceScorer` (`w_confidence` 0.5). Unknown latency or
+  confidence drop out of the weighting.
+- **Task typing.** `classify_task(effort, prompt)` -> `<effort>:<chat|code|long>`: regex code markers
+  (fences, tracebacks, `def`/`class`/`import`), `long` above 2000 chars, else `chat`. For histories
+  the latest user turn is classified. No LLM call.
+- **Integration.** Optional `basal_ganglia` block in `config/llm_router.yaml` (commented example, not
+  enabled). With `enabled: true`:
+  - effort with a cascade ladder: the bandit picks the starting rung; rungs below it are not tried,
+    escalation above it is unchanged. The starting rung is rewarded from its own trail attempt;
+  - effort listed under `arms`: the bandit picks which admissible entry to call first; if that entry
+    (with its fallback chain) raises, the requested entry is called as before;
+  - otherwise, `mock=True`, or the block absent/disabled: routing is exactly unchanged.
+  `LLMRouter(basal_ganglia=...)` injects a service (`core/basal_ganglia.py`); otherwise one is built
+  lazily from config on first use (prior/decay/reward are read then; `arms` are re-read every call).
+- **Persistence.** `PosteriorStorePort` (`core/ports/basal_ganglia.py`) ->
+  `JsonPosteriorStore` (`core/adapters/posterior_store.py`) at `paths.data_path("basal_ganglia.json")`,
+  resolved at use, never at import. Loaded on first choice/outcome; written every `persist_every`
+  outcomes (default 5) via temp file + `os.replace`. Missing file -> fresh posteriors; corrupt or
+  invalid file -> fresh posteriors and one WARNING per path and process; save errors are logged, never
+  raised.
+- **Surface.** `/api/health` adds `basal_ganglia: {task_type: {arm: {mean, pulls}}}` read from the
+  store (works across processes), or `null` when nothing is persisted. One INFO line per choice and
+  per outcome (`Basal ganglia: <task> -> <arm> reward <r>`).
+- **Acceptance.** Seeded simulation (true rates 0.8 vs 0.3, 500 rounds): the better arm is chosen in
+  >= 85 % of rounds and >= 90 % of the last 200 (observed ~97-99 % across seeds), regret falls; a
+  vetoed arm is never chosen even with the best posterior; missing/corrupt store loads fresh without
+  raising; existing router tests pass with the block absent.
+- **Known limits.** Tools are not arms yet (models only). Up to `persist_every - 1` outcomes are lost
+  on a crash. Several processes writing the same store overwrite each other (last write wins).
+  Unplayed arms keep their (possibly stale) posterior until played; homeostasis vetoes cover
+  resource-driven changes. Confidence is the heuristic scorer of section 3, not user feedback.
+  Prior/decay/reward changes need a restart (the service is built once).
 
 ## 5. Thalamus: salience-based context budget (Phase 3)
 
