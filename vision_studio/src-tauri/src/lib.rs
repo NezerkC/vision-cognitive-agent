@@ -1,3 +1,4 @@
+mod backend_sidecar;
 mod workspace_guard;
 
 use scraper::{Html, Selector};
@@ -6,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, RunEvent, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -190,6 +191,11 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(WorkspaceState::default())
+        .manage(backend_sidecar::BackendProcess::default())
+        .setup(|app| {
+            backend_sidecar::start(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             greet, 
             web_search_duckduckgo,
@@ -198,6 +204,11 @@ pub fn run() {
             execute_powershell_command,
             set_workspace_root
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+                backend_sidecar::stop(app);
+            }
+        });
 }
