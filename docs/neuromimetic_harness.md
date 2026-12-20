@@ -29,7 +29,7 @@ the router silently fell back to the cloud.
 |---|-----------|----------------|-------|--------|
 | 1 | Interoception | insula | 1 | **Implemented** |
 | 2 | Homeostasis | hypothalamus | 1 | **Implemented** |
-| 3 | Surprise-driven model cascade | prediction error | 2 | Planned |
+| 3 | Surprise-driven model cascade | prediction error | 2 | **Implemented** |
 | 4 | Learned model/tool selection | basal ganglia | 2 | Planned |
 | 5 | Salience-based context budget | thalamus | 3 | Planned |
 | 6 | Sleep consolidation | hippocampus | 3 | Planned |
@@ -80,22 +80,50 @@ the router silently fell back to the cloud.
   and adds `homeostasis: {signals, regulation}`. The WebSocket telemetry loop uses the same readout.
 - **Acceptance.** Policy table tests; router tests with fake sensor/LLM prove skip, legacy behavior
   without `memory_gb`, and telemetry feed; health returns valid JSON (`allow_nan=False`).
-- **Known limits.** `context_tokens` and `max_retries` are computed but not yet consumed (Phase 2/3).
+- **Known limits.** `max_retries` bounds cascade escalations and `context_tokens` trims message
+  histories (section 3); the salience-based packer of section 5 is still pending.
   Telemetry is per process: under the multi-process watchdog (`core/main.py`) the gateway sees fresh
   resource signals but not the router's call history; the in-process orchestrator
   (`core/orchestrator.py`) shares one homeostat.
 
-## 3. Surprise-driven model cascade (Phase 2)
+## 3. Surprise-driven model cascade (implemented)
 
 - **Problem.** Effort level is chosen up front (`esfuerzo_bajo|medio|alto`); a hard question on the
   small model is never escalated, an easy one on the large model wastes tokens.
-- **Mechanism.** FrugalGPT-style cascade: answer with the cheapest admissible model, score
-  confidence (mean token logprob when the provider returns it, else a self-consistency or verifier
-  check), escalate only when confidence < threshold. Homeostasis bounds the cascade depth
-  (`max_retries`) and which rungs are local.
-- **I/O.** In: prompt, cascade rungs from config, regulation. Out: answer, rung used, confidence.
-- **Acceptance.** With a fake LLM, low-confidence answers escalate exactly once per rung; total cost
-  on a fixed eval set drops versus always-large at equal accuracy.
+- **Mechanism.** FrugalGPT-style cascade. Pure `next_step(rungs, trail, threshold, regulation)` in
+  `core/domain/cascade.py`; `run_cascade` (`core/cascade.py`) loops it over an injected `ask(rung)`
+  and a `ConfidenceScorer` (`core/ports/confidence.py`). Decision rules:
+  - rungs run cheapest first; stop as soon as confidence >= threshold (or is unknown, `None`);
+  - escalate only on low confidence, at most `regulation.max_retries` times (`0` = single shot);
+  - local rungs vetoed by homeostasis (`local_skip_reason`) are skipped and appear in the trail;
+  - a provider error is not low confidence: each rung keeps its own fallback chain inside
+    `_call_entry`; if the rung still fails it is recorded as `error` and the next rung runs without
+    consuming an escalation; if no rung answers, the last error is raised;
+  - when nothing is confident, the most confident answer wins (ties go to the larger rung).
+- **Confidence** (`core/adapters/confidence.py`). `DefaultConfidenceScorer`: heuristic red flags
+  (empty answer, `finish_reason == "length"`, uncertainty/refusal markers in the first 300 chars,
+  English and Spanish) score 0.0/0.2/0.3; otherwise `exp(mean token logprob)` when the provider
+  returned logprobs; otherwise a neutral 0.8. No extra LLM calls. TODO: verifier/self-consistency.
+- **Logprobs.** Opt-in per entry with `logprobs: true` (sends `logprobs=true, top_logprobs=1`).
+  OpenAI returns `choices[0].logprobs.content[*].logprob`; llama.cpp server returns the same shape
+  for non-streaming chat (its source maps `top_logprobs` to `n_probs`, so `1` keeps it small; `0`
+  would return none). Ollama's OpenAI-compat docs still list logprobs as unsupported although its
+  source attaches them when present: leave the flag off for Ollama unless verified on your version.
+  Anthropic/Gemini compat layers: not verified, keep off.
+- **Context budget.** `core/domain/context_budget.py::fit_messages` drops the oldest non-system
+  turns until the chars/4 estimate fits `regulation.context_tokens` (system and latest turn always
+  kept; one INFO line per trim). Applied in `LLMRouter._complete_recorded` to message histories.
+- **Config.** Optional `cascade` block in `config/llm_router.yaml` (`confidence_threshold`, default
+  0.6; `ladders` per effort; `default` ladder). Rungs are effort keys of the active strategy, so they
+  reuse `api_base`, `memory_gb`, `api_key`, `fallback`. No block = previous behavior. `mock=True`
+  bypasses the cascade.
+- **Observability.** Every rung call is recorded in telemetry via `_complete_recorded`; one INFO
+  `Cascade trail: ...` line per cascade; `LLMRouter.last_cascade` (`CascadeResult.to_dict()`).
+- **Known limits.** Current callers (`enrutar_peticion`) send one user turn, so the context budget
+  only bites for history callers and never truncates the latest turn. Keyword markers can misfire
+  (e.g. a legitimate "no puedo" near the start). A rung whose fallback chain lands on a cheaper entry
+  is still reported under the rung's name (the model id is exact). Cost reduction on an eval set is
+  not measured yet. Telemetry stores latency/success/tokens, not confidence.
 
 ## 4. Basal ganglia: learned model/tool selection (Phase 2)
 

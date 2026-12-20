@@ -11,8 +11,13 @@ from cognitivo import llm_client
 from cognitivo.gestor_modelos_locales import pull_model_if_missing
 from cognitivo.llm_client import ChatCompletionPort, resolve_api_key
 from core import paths
+from core.adapters.confidence import DefaultConfidenceScorer
+from core.cascade import run_cascade
+from core.domain.cascade import CascadeResult, Rung
+from core.domain.context_budget import fit_messages
 from core.domain.homeostasis import Setpoints, local_skip_reason
 from core.homeostasis import Homeostat, get_default_homeostat
+from core.ports.confidence import ConfidenceScorer
 
 # Configure logging
 logging.basicConfig(
@@ -29,6 +34,7 @@ EMOTIONS_PATH = str(paths.config_path("emotions.json"))
 __all__ = ["LLMRouter", "enrutar_peticion", "resolve_api_key"]
 
 _LOCAL_HOSTS = ("localhost:11434", "localhost:1234", "127.0.0.1:11434", "127.0.0.1:1234")
+_DEFAULT_CONFIDENCE_THRESHOLD = 0.6
 
 
 class LocalModelSkippedError(RuntimeError):
@@ -54,11 +60,14 @@ class LLMRouter:
         port: int = 5000,
         llm: ChatCompletionPort | None = None,
         homeostat: Homeostat | None = None,
+        confidence: ConfidenceScorer | None = None,
     ):
         self.host = host
         self.port = port
         self._llm = llm
         self.homeostat = homeostat or get_default_homeostat()
+        self.confidence = confidence or DefaultConfidenceScorer()
+        self.last_cascade: CascadeResult | None = None  # cheap to inspect: rung trail of the last cascade
         self.config = {}
         self.pending_searches = {}  # request_id -> asyncio.Future
         self.load_config()
@@ -101,8 +110,40 @@ class LLMRouter:
     async def call_llm(self, effort: str, prompt: str, mock: bool = False) -> tuple[str, str]:
         """
         Calls the model for the given effort level. Falls back recursively if it fails.
+        With a `cascade` ladder configured for this effort, climbs it cheapest first and escalates only on
+        low confidence (provider errors keep using the fallback chain of each rung).
         Returns: (response_text, model_name_used)
         """
+        cascade_cfg = (self.config or {}).get("cascade") or {}
+        ladder = (cascade_cfg.get("ladders") or {}).get(effort) or cascade_cfg.get("default")
+        if ladder and not mock:
+            threshold = float(cascade_cfg.get("confidence_threshold", _DEFAULT_CONFIDENCE_THRESHOLD))
+            return await self._call_cascade(list(ladder), threshold, prompt)
+        text, model, _ = await self._call_entry(effort, prompt, mock)
+        return text, model
+
+    def _rung(self, effort: str) -> Rung:
+        cfg = self.get_model_config(effort) or {}
+        local = _is_local(cfg.get("model") or "", cfg.get("api_base"))
+        return Rung(effort, local=local, memory_gb=_as_gb(cfg.get("memory_gb")))
+
+    async def _call_cascade(self, ladder: list[str], threshold: float, prompt: str) -> tuple[str, str]:
+        async def ask(rung: Rung):
+            return await self._call_entry(rung.name, prompt, False)
+
+        regulation = self.homeostat.regulate()
+        result = await run_cascade(
+            tuple(self._rung(e) for e in ladder), threshold, regulation, ask, self.confidence.score
+        )
+        self.last_cascade = result
+        steps = " -> ".join(
+            f"{a.rung}({a.outcome.value}{'' if a.confidence is None else f' {a.confidence:.2f}'})" for a in result.trail
+        )
+        logger.info(f"Cascade trail: {steps}; stop={result.stop_reason}; max_retries={regulation.max_retries}")
+        return result.answer, result.model
+
+    async def _call_entry(self, effort: str, prompt: str, mock: bool) -> tuple[str, str, object]:
+        """One config entry with its provider fallback chain. Returns (text, model_used, raw_response)."""
         model_cfg = self.get_model_config(effort)
         if not model_cfg:
             raise ValueError(f"No configuration found for effort level: {effort}")
@@ -142,7 +183,7 @@ class LLMRouter:
             logger.info(
                 f"[MOCK] Simulating completion for model {model_name} at effort '{effort}' (Temp: {temp}, MaxTokens: {max_tokens})"
             )
-            return f"Mock response for prompt: '{prompt}' using {model_name} (temperature={temp})", model_name
+            return f"Mock response for prompt: '{prompt}' using {model_name} (temperature={temp})", model_name, None
 
         api_base = model_cfg.get("api_base")
         es_local = _is_local(model_name, api_base)
@@ -174,6 +215,9 @@ class LLMRouter:
                 kwargs["api_base"] = api_base
             if api_key:
                 kwargs["api_key"] = api_key
+            if model_cfg.get("logprobs"):  # opt-in: only for providers known to return them
+                kwargs["logprobs"] = True
+                kwargs["top_logprobs"] = 1
 
             timeout_segundos = 30.0
             if es_local:
@@ -194,7 +238,7 @@ class LLMRouter:
             else:
                 logger.info(f"Timeout configured as {timeout_segundos}s for cloud model {model_name}.")
 
-            response_text = await self._complete_recorded(
+            response = await self._complete_recorded(
                 model_name,
                 es_local,
                 prompt,
@@ -203,14 +247,14 @@ class LLMRouter:
                 max_tokens=max_tokens,
                 **kwargs,
             )
-            return response_text, model_name
+            return response.choices[0].message.content, model_name, response
 
         except Exception as e:
             logger.warning(f"Failed LLM call for model {model_name}: {e}")
             if fallback:
                 logger.info(f"Falling back from '{effort}' to '{fallback}'...")
                 try:
-                    return await self.call_llm(fallback, prompt, mock)
+                    return await self._call_entry(fallback, prompt, mock)
                 except Exception as fb_err:
                     logger.warning(f"Fallback '{fallback}' also failed: {fb_err}")
 
@@ -221,7 +265,7 @@ class LLMRouter:
                 if or_key:
                     try:
                         logger.info("Calling OpenRouter fallback: google/gemini-2.5-flash:free")
-                        response_text = await self._complete_recorded(
+                        response = await self._complete_recorded(
                             "openrouter/google/gemini-2.5-flash:free",
                             False,
                             prompt,
@@ -232,7 +276,7 @@ class LLMRouter:
                             api_key=or_key,
                         )
                         logger.info("Successfully recovered using OpenRouter fallback!")
-                        return response_text, "openrouter/google/gemini-2.5-flash:free"
+                        return response.choices[0].message.content, "openrouter/google/gemini-2.5-flash:free", response
                     except Exception as or_err:
                         logger.error(f"OpenRouter fallback also failed: {or_err}")
                 else:
@@ -240,12 +284,22 @@ class LLMRouter:
 
             raise e
 
-    async def _complete_recorded(self, model_name: str, local: bool, prompt: str, **kwargs) -> str:
-        """Call the provider and feed the outcome (latency, success, tokens) into interoception."""
+    async def _complete_recorded(self, model_name: str, local: bool, prompt: str | list[dict], **kwargs):
+        """Call the provider and feed the outcome (latency, success, tokens) into interoception.
+
+        ``prompt`` is a single user turn or a full message history; a history is trimmed (oldest
+        non-system turns first) to the homeostatic ``context_tokens`` budget.
+        """
+        messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else list(prompt)
+        if len(messages) > 1:
+            budget = self.homeostat.regulate().context_tokens
+            messages, dropped = fit_messages(messages, budget)
+            if dropped:
+                logger.info(f"Context budget {budget} tokens: dropped {dropped} oldest message(s) for {model_name}")
         telemetry = self.homeostat.telemetry
         started = time.monotonic()
         try:
-            response = await self.llm.complete(model_name, [{"role": "user", "content": prompt}], **kwargs)
+            response = await self.llm.complete(model_name, messages, **kwargs)
         except Exception:
             telemetry.record(model=model_name, local=local, latency_s=time.monotonic() - started, success=False)
             raise
@@ -253,7 +307,7 @@ class LLMRouter:
         telemetry.record(
             model=model_name, local=local, latency_s=time.monotonic() - started, success=True, tokens=tokens
         )
-        return response.choices[0].message.content
+        return response
 
     async def publish_log(self, writer, message: str):
         event = {"action": "publish", "topic": "canal.sistema.contexto_actual", "data": {"contexto": message}}

@@ -160,3 +160,150 @@ async def test_router_records_local_failures_into_telemetry(monkeypatch):
     snap = telemetry.snapshot()
     assert snap.consecutive_local_failures == 1
     assert snap.calls_in_window == 2
+
+
+# ---------------------------------------------------------------------------
+# Surprise-driven cascade: escalate on low confidence, bounded by homeostasis.
+# ---------------------------------------------------------------------------
+class _ScriptedLLM:
+    """Replies per model; records the model, messages and request params of every call."""
+
+    def __init__(self, replies, fail_models=()):
+        self.replies = replies
+        self.fail_models = set(fail_models)
+        self.calls = []
+        self.params = []
+        self.messages = []
+
+    async def complete(self, model, messages, **kwargs):
+        self.calls.append(model)
+        self.params.append(kwargs)
+        self.messages.append(messages)
+        if model in self.fail_models:
+            raise RuntimeError(f"{model} unavailable")
+        choice = SimpleNamespace(
+            message=SimpleNamespace(content=self.replies.get(model, "ok")), finish_reason="stop", logprobs=None
+        )
+        return SimpleNamespace(choices=[choice], usage=SimpleNamespace(total_tokens=10))
+
+
+_SMALL = {"model": "openai/small", "fallback": None}
+_LARGE = {"model": "openai/large", "fallback": None}
+_CASCADE = {"confidence_threshold": 0.6, "ladders": {"large": ["small", "large"]}}
+
+
+def _cascade_router(monkeypatch, llm, cascade=_CASCADE, free_commit_gb=32.0, small=_SMALL):
+    router, telemetry, _ = _router(monkeypatch, free_commit_gb, llm)
+    router.config = {"models": {"small": small, "large": _LARGE}, "cascade": cascade}
+    return router, telemetry
+
+
+@pytest.mark.unit
+async def test_without_cascade_block_there_is_a_single_call(monkeypatch):
+    llm = _ScriptedLLM({"openai/large": "I'm not sure."})
+    router, _ = _cascade_router(monkeypatch, llm, cascade=None)
+
+    _, model = await router.call_llm("large", "hi")
+
+    assert model == "openai/large"
+    assert llm.calls == ["openai/large"]
+    assert router.last_cascade is None
+
+
+@pytest.mark.unit
+async def test_cascade_answers_with_the_cheapest_confident_rung(monkeypatch):
+    llm = _ScriptedLLM({"openai/small": "Paris."})
+    router, _ = _cascade_router(monkeypatch, llm)
+
+    text, model = await router.call_llm("large", "capital of France?")
+
+    assert (text, model) == ("Paris.", "openai/small")
+    assert llm.calls == ["openai/small"]
+    assert router.last_cascade.rung == "small"
+
+
+@pytest.mark.unit
+async def test_cascade_escalates_low_confidence_and_records_each_rung(monkeypatch, caplog):
+    llm = _ScriptedLLM({"openai/small": "I'm not sure.", "openai/large": "Paris."})
+    router, telemetry = _cascade_router(monkeypatch, llm)
+
+    with caplog.at_level("INFO", logger="LLMRouter"):
+        text, model = await router.call_llm("large", "capital of France?")
+
+    assert (text, model) == ("Paris.", "openai/large")
+    assert llm.calls == ["openai/small", "openai/large"]
+    assert [a.rung for a in router.last_cascade.trail] == ["small", "large"]
+    assert telemetry.snapshot().calls_in_window == 2
+    assert any("Cascade trail" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.unit
+async def test_cascade_only_applies_to_configured_efforts(monkeypatch):
+    llm = _ScriptedLLM({"openai/small": "I'm not sure."})
+    router, _ = _cascade_router(monkeypatch, llm)
+
+    _, model = await router.call_llm("small", "hi")
+
+    assert llm.calls == ["openai/small"]
+    assert router.last_cascade is None
+
+
+@pytest.mark.unit
+async def test_default_ladder_applies_to_unlisted_efforts(monkeypatch):
+    llm = _ScriptedLLM({"openai/small": "I'm not sure."})
+    router, _ = _cascade_router(monkeypatch, llm, cascade={"default": ["small", "large"]})
+
+    _, model = await router.call_llm("small", "hi")
+
+    assert model == "openai/large"
+
+
+@pytest.mark.unit
+async def test_exhausted_body_makes_the_cascade_single_shot(monkeypatch):
+    llm = _ScriptedLLM({"openai/small": "I'm not sure."})
+    router, _ = _cascade_router(monkeypatch, llm, free_commit_gb=1.0)
+
+    _, model = await router.call_llm("large", "hi")
+
+    assert model == "openai/small"
+    assert router.last_cascade.stop_reason == "max_retries"
+
+
+@pytest.mark.unit
+async def test_provider_error_is_not_low_confidence(monkeypatch):
+    llm = _ScriptedLLM({"openai/large": "Paris."}, fail_models={"openai/small"})
+    router, _ = _cascade_router(monkeypatch, llm, free_commit_gb=1.0)  # max_retries == 0
+
+    _, model = await router.call_llm("large", "hi")
+
+    assert model == "openai/large"
+    assert router.last_cascade.trail[0].outcome.value == "error"
+
+
+@pytest.mark.unit
+async def test_logprobs_are_requested_only_for_flagged_entries(monkeypatch):
+    llm = _ScriptedLLM({"openai/small": "I'm not sure.", "openai/large": "Paris."})
+    router, _ = _cascade_router(monkeypatch, llm, small={**_SMALL, "logprobs": True})
+
+    await router.call_llm("large", "hi")
+
+    assert llm.params[0]["logprobs"] is True
+    assert llm.params[0]["top_logprobs"] == 1
+    assert "logprobs" not in llm.params[1]
+
+
+@pytest.mark.unit
+async def test_context_budget_trims_oldest_history_once(monkeypatch, caplog):
+    llm = _ScriptedLLM({})
+    router, _ = _cascade_router(monkeypatch, llm, free_commit_gb=3.0)  # stressed: 2048 tokens
+    history = [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "x" * 20000},
+        {"role": "user", "content": "latest"},
+    ]
+
+    with caplog.at_level("INFO", logger="LLMRouter"):
+        await router._complete_recorded("openai/small", False, history)
+
+    assert llm.messages[0] == [history[0], history[2]]
+    assert sum("Context budget" in r.getMessage() for r in caplog.records) == 1

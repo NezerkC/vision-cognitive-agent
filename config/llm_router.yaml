@@ -58,3 +58,12 @@ strategies:
     esfuerzo_medio:
       fallback: esfuerzo_bajo
       model: openai/gpt-4o-mini
+# Optional surprise-driven cascade (docs/neuromimetic_harness.md, section 3). Absent = single entry +
+# fallback chain, as before. Rungs are effort keys of the active strategy, cheapest first; an entry may
+# set `logprobs: true` when its server returns token logprobs (OpenAI, llama.cpp server).
+# cascade:
+#   confidence_threshold: 0.6
+#   ladders:
+#     esfuerzo_medio: [esfuerzo_bajo, esfuerzo_medio]
+#     esfuerzo_alto: [esfuerzo_bajo, esfuerzo_medio, esfuerzo_alto]
+#   default: [esfuerzo_bajo, esfuerzo_medio]
