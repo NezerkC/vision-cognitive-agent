@@ -44,3 +44,119 @@ def test_resolve_api_key_never_sends_unresolved_references(monkeypatch, referenc
 @pytest.mark.parametrize("value", [None, ""])
 def test_resolve_api_key_without_value(value):
     assert resolve_api_key(value) is None
+
+
+# ---------------------------------------------------------------------------
+# Homeostasis integration: the router asks interoception before going local.
+# ---------------------------------------------------------------------------
+from types import SimpleNamespace  # noqa: E402
+
+from core.adapters.performance_telemetry import RollingPerformanceTelemetry  # noqa: E402
+from core.domain.homeostasis import ResourceReading, Setpoints  # noqa: E402
+from core.homeostasis import Homeostat  # noqa: E402
+
+
+class _FakeSensor:
+    def __init__(self, free_commit_gb):
+        self.reading = ResourceReading(free_commit_gb=free_commit_gb, free_ram_gb=16.0, free_vram_gb=None)
+
+    def read(self):
+        return self.reading
+
+
+class _FakeLLM:
+    def __init__(self, fail_models=()):
+        self.calls = []
+        self.fail_models = set(fail_models)
+
+    async def complete(self, model, messages, **kwargs):
+        self.calls.append(model)
+        if model in self.fail_models:
+            raise RuntimeError("cudaMalloc failed: out of memory")
+        message = SimpleNamespace(content=f"answer from {model}")
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=SimpleNamespace(total_tokens=42))
+
+
+_LOCAL = {"model": "ollama/big:14b", "api_base": "http://localhost:11434", "fallback": "cloud", "memory_gb": 9.0}
+_CLOUD = {"model": "openai/gpt-4o-mini", "fallback": None}
+
+
+def _router(monkeypatch, free_commit_gb, llm, local_cfg=None):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    pulls = []
+
+    async def fake_pull(model_name, mock=False):
+        pulls.append(model_name)
+        return True
+
+    monkeypatch.setattr("cognitivo.llm_router.pull_model_if_missing", fake_pull)
+    telemetry = RollingPerformanceTelemetry()
+    homeostat = Homeostat(_FakeSensor(free_commit_gb), telemetry, Setpoints())
+    router = LLMRouter(llm=llm, homeostat=homeostat)
+    router.config = {"models": {"local": local_cfg or _LOCAL, "cloud": _CLOUD}}
+    router.benchmarks = {}
+    return router, telemetry, pulls
+
+
+@pytest.mark.unit
+async def test_router_uses_local_model_when_body_is_calm(monkeypatch):
+    llm = _FakeLLM()
+    router, telemetry, pulls = _router(monkeypatch, 32.0, llm)
+
+    _, model = await router.call_llm("local", "hi")
+
+    assert model == "ollama/big:14b"
+    assert pulls == ["ollama/big:14b"]
+    snap = telemetry.snapshot()
+    assert snap.calls_in_window == 1
+    assert snap.tokens_in_window == 42
+
+
+@pytest.mark.unit
+async def test_router_skips_local_model_larger_than_commit_budget(monkeypatch, caplog):
+    llm = _FakeLLM()
+    router, telemetry, pulls = _router(monkeypatch, 6.0, llm)
+
+    with caplog.at_level("WARNING", logger="LLMRouter"):
+        _, model = await router.call_llm("local", "hi")
+
+    assert model == "openai/gpt-4o-mini"
+    assert llm.calls == ["openai/gpt-4o-mini"]
+    assert pulls == []
+    assert any("Homeostasis skipped local model ollama/big:14b" in r.getMessage() for r in caplog.records)
+    # A skip is a decision, not a failure: it must not trip the local circuit breaker.
+    assert telemetry.snapshot().consecutive_local_failures == 0
+
+
+@pytest.mark.unit
+async def test_router_skips_any_local_model_when_exhausted(monkeypatch):
+    llm = _FakeLLM()
+    router, _, _ = _router(monkeypatch, 1.0, llm, local_cfg={**_LOCAL, "memory_gb": None})
+
+    _, model = await router.call_llm("local", "hi")
+
+    assert model == "openai/gpt-4o-mini"
+
+
+@pytest.mark.unit
+async def test_router_without_memory_gb_keeps_legacy_behavior_under_strain(monkeypatch):
+    llm = _FakeLLM()
+    local = {k: v for k, v in _LOCAL.items() if k != "memory_gb"}
+    router, _, _ = _router(monkeypatch, 6.0, llm, local_cfg=local)
+
+    _, model = await router.call_llm("local", "hi")
+
+    assert model == "ollama/big:14b"
+
+
+@pytest.mark.unit
+async def test_router_records_local_failures_into_telemetry(monkeypatch):
+    llm = _FakeLLM(fail_models={"ollama/big:14b"})
+    router, telemetry, _ = _router(monkeypatch, 32.0, llm)
+
+    _, model = await router.call_llm("local", "hi")
+
+    assert model == "openai/gpt-4o-mini"
+    snap = telemetry.snapshot()
+    assert snap.consecutive_local_failures == 1
+    assert snap.calls_in_window == 2

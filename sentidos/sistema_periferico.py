@@ -20,6 +20,7 @@ from langchain_community.document_loaders import CSVLoader, PyPDFLoader, TextLoa
 from cognitivo import llm_client
 from cognitivo.cuadernos_manager import CuadernosManager
 from core import paths
+from core.homeostasis import get_default_homeostat
 from sentidos.credenciales import guardar_credencial, leer_credenciales_enmascaradas
 from sentidos.seguridad_local import accept_local_websocket, install_local_origin_guards
 
@@ -310,12 +311,24 @@ async def api_presets_llamacpp():
     return PROVIDER_RECOMMENDATIONS
 
 
+def _homeostasis_snapshot() -> tuple[dict | None, dict | None]:
+    """(legacy emotion, homeostasis status) derived from interoception; (None, None) if unavailable."""
+    try:
+        status = get_default_homeostat().status()
+        regulation = status["regulation"]
+        return {"estado": regulation["state"], "intensidad": regulation["intensity"]}, status
+    except Exception as e:
+        logger.error(f"Error reading homeostasis: {e}")
+        return None, None
+
+
 @app.get("/api/health")
 async def get_health():
     """
     Aggregate health endpoint that returns:
       - Service process status (from watchdog .health_status.json)
-      - Current emotional state (from config/emotions.json)
+      - Affective state derived from homeostasis (legacy {estado, intensidad} shape) plus the full
+        interoceptive signals and regulation under "homeostasis"
       - Memory tier storage usage (from memoria_activa/ size × config)
     """
     result = {"services": {}, "emotion": None, "memory_tier": {"hot_usage_pct": 0.0, "hot_usage_gb": 0.0}}
@@ -330,14 +343,8 @@ async def get_health():
     except Exception as e:
         logger.error(f"Error reading health status: {e}")
 
-    # 2. Read emotional state
-    emotion_path = _config_file("emotions.json")
-    try:
-        if os.path.exists(emotion_path):
-            with open(emotion_path, encoding="utf-8") as f:
-                result["emotion"] = json.load(f)
-    except Exception as e:
-        logger.error(f"Error reading emotions: {e}")
+    # 2. Affective state = readout of homeostasis (config/emotions.json is no longer the source of truth)
+    result["emotion"], result["homeostasis"] = _homeostasis_snapshot()
 
     # 3. Calculate hot memory tier disk usage
     memoria_path = str(paths.data_path("memoria_activa"))
@@ -1466,15 +1473,8 @@ async def periodic_telemetry_loop():
                     except Exception:
                         pass
 
-                # 2. Emotion state
-                emotion = None
-                emotion_path = _config_file("emotions.json")
-                if os.path.exists(emotion_path):
-                    try:
-                        with open(emotion_path, encoding="utf-8") as f:
-                            emotion = json.load(f)
-                    except Exception:
-                        pass
+                # 2. Affective state derived from homeostasis
+                emotion, _ = _homeostasis_snapshot()
 
                 # 3. 4D Memory Radar Nodes
                 memory_nodes = []

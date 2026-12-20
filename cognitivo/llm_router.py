@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import sys
+import time
 
 import yaml
 
@@ -10,6 +11,8 @@ from cognitivo import llm_client
 from cognitivo.gestor_modelos_locales import pull_model_if_missing
 from cognitivo.llm_client import ChatCompletionPort, resolve_api_key
 from core import paths
+from core.domain.homeostasis import Setpoints, local_skip_reason
+from core.homeostasis import Homeostat, get_default_homeostat
 
 # Configure logging
 logging.basicConfig(
@@ -25,12 +28,37 @@ EMOTIONS_PATH = str(paths.config_path("emotions.json"))
 
 __all__ = ["LLMRouter", "enrutar_peticion", "resolve_api_key"]
 
+_LOCAL_HOSTS = ("localhost:11434", "localhost:1234", "127.0.0.1:11434", "127.0.0.1:1234")
+
+
+class LocalModelSkippedError(RuntimeError):
+    """Homeostasis vetoed a local model; handled like a failure for fallback, but not recorded as one."""
+
+
+def _is_local(model_name: str, api_base: str | None) -> bool:
+    return model_name.startswith("ollama/") or any(h in (api_base or "").lower() for h in _LOCAL_HOSTS)
+
+
+def _as_gb(value) -> float | None:
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        logger.warning(f"Ignoring invalid memory_gb value: {value!r}")
+        return None
+
 
 class LLMRouter:
-    def __init__(self, host: str = "127.0.0.1", port: int = 5000, llm: ChatCompletionPort | None = None):
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 5000,
+        llm: ChatCompletionPort | None = None,
+        homeostat: Homeostat | None = None,
+    ):
         self.host = host
         self.port = port
         self._llm = llm
+        self.homeostat = homeostat or get_default_homeostat()
         self.config = {}
         self.pending_searches = {}  # request_id -> asyncio.Future
         self.load_config()
@@ -42,6 +70,9 @@ class LLMRouter:
             logger.info("Configuration loaded successfully.")
         except Exception as e:
             logger.error(f"Failed to load router config: {e}")
+        homeostasis_cfg = (self.config or {}).get("homeostasis")
+        if homeostasis_cfg:
+            self.homeostat.setpoints = Setpoints.from_mapping(homeostasis_cfg.get("setpoints"))
         self.benchmarks = {}
         try:
             benchmark_path = str(paths.config_path("model_benchmarks.json"))
@@ -113,35 +144,36 @@ class LLMRouter:
             )
             return f"Mock response for prompt: '{prompt}' using {model_name} (temperature={temp})", model_name
 
+        api_base = model_cfg.get("api_base")
+        es_local = _is_local(model_name, api_base)
+        skip_reason = None
+        if es_local:
+            skip_reason = local_skip_reason(self.homeostat.regulate(), _as_gb(model_cfg.get("memory_gb")))
+            if skip_reason:
+                logger.warning(f"Homeostasis skipped local model {model_name}: {skip_reason}")
+
         # Ensure local model is downloaded if it is an Ollama model
-        if model_name.startswith("ollama/"):
+        if model_name.startswith("ollama/") and not skip_reason:
             pulled_ok = await pull_model_if_missing(model_name, mock=False)
             if not pulled_ok:
                 logger.warning(f"Failed to verify local model '{model_name}' presence.")
 
-        api_base = model_cfg.get("api_base")
         api_key = resolve_api_key(model_cfg.get("api_key"))
 
-        logger.info(
-            f"Attempting LLM call using model: {model_name} (Effort: {effort}, Temp: {temp}, MaxTokens: {max_tokens})"
-        )
+        if not skip_reason:
+            logger.info(
+                f"Attempting LLM call using model: {model_name} (Effort: {effort}, Temp: {temp}, MaxTokens: {max_tokens})"
+            )
 
         try:
+            if skip_reason:
+                raise LocalModelSkippedError(skip_reason)
             # API base/key overrides from config (e.g. LM Studio's local server)
             kwargs = {}
             if api_base:
                 kwargs["api_base"] = api_base
             if api_key:
                 kwargs["api_key"] = api_key
-
-            # Detect if model is local (Ollama or LM Studio) for generous timeout
-            es_local = model_name.startswith("ollama/") or (
-                api_base
-                and any(
-                    h in (api_base or "").lower()
-                    for h in ["localhost:11434", "localhost:1234", "127.0.0.1:11434", "127.0.0.1:1234"]
-                )
-            )
 
             timeout_segundos = 30.0
             if es_local:
@@ -162,15 +194,15 @@ class LLMRouter:
             else:
                 logger.info(f"Timeout configured as {timeout_segundos}s for cloud model {model_name}.")
 
-            response = await self.llm.complete(
+            response_text = await self._complete_recorded(
                 model_name,
-                [{"role": "user", "content": prompt}],
+                es_local,
+                prompt,
                 timeout=timeout_segundos,
                 temperature=temp,
                 max_tokens=max_tokens,
                 **kwargs,
             )
-            response_text = response.choices[0].message.content
             return response_text, model_name
 
         except Exception as e:
@@ -189,16 +221,16 @@ class LLMRouter:
                 if or_key:
                     try:
                         logger.info("Calling OpenRouter fallback: google/gemini-2.5-flash:free")
-                        response = await self.llm.complete(
+                        response_text = await self._complete_recorded(
                             "openrouter/google/gemini-2.5-flash:free",
-                            [{"role": "user", "content": prompt}],
+                            False,
+                            prompt,
                             timeout=20.0,
                             temperature=temp,
                             max_tokens=max_tokens,
                             api_base="https://openrouter.ai/api/v1",
                             api_key=or_key,
                         )
-                        response_text = response.choices[0].message.content
                         logger.info("Successfully recovered using OpenRouter fallback!")
                         return response_text, "openrouter/google/gemini-2.5-flash:free"
                     except Exception as or_err:
@@ -207,6 +239,21 @@ class LLMRouter:
                     logger.warning("OPENROUTER_API_KEY not found in environment. Cannot perform OpenRouter fallback.")
 
             raise e
+
+    async def _complete_recorded(self, model_name: str, local: bool, prompt: str, **kwargs) -> str:
+        """Call the provider and feed the outcome (latency, success, tokens) into interoception."""
+        telemetry = self.homeostat.telemetry
+        started = time.monotonic()
+        try:
+            response = await self.llm.complete(model_name, [{"role": "user", "content": prompt}], **kwargs)
+        except Exception:
+            telemetry.record(model=model_name, local=local, latency_s=time.monotonic() - started, success=False)
+            raise
+        tokens = getattr(getattr(response, "usage", None), "total_tokens", 0) or 0
+        telemetry.record(
+            model=model_name, local=local, latency_s=time.monotonic() - started, success=True, tokens=tokens
+        )
+        return response.choices[0].message.content
 
     async def publish_log(self, writer, message: str):
         event = {"action": "publish", "topic": "canal.sistema.contexto_actual", "data": {"contexto": message}}

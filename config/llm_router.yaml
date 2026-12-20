@@ -25,6 +25,7 @@ strategies:
       api_base: http://localhost:11434
       fallback: null
       model: ollama/llama3.2:latest
+      memory_gb: 2.0
     esfuerzo_medio:
       api_base: https://openrouter.ai/api/v1
       fallback: esfuerzo_bajo
@@ -34,14 +35,17 @@ strategies:
       api_base: http://localhost:11434
       fallback: esfuerzo_bajo
       model: ollama/deepseek-r1:14b
+      memory_gb: 9.0
     esfuerzo_bajo:
       api_base: http://localhost:11434
       fallback: null
       model: ollama/llama3.2:latest
+      memory_gb: 2.0
     esfuerzo_medio:
       api_base: http://localhost:11434
       fallback: esfuerzo_bajo
       model: ollama/qwen2.5-coder:14b
+      memory_gb: 9.0
   suscripcion_mensual:
     esfuerzo_alto:
       fallback: esfuerzo_bajo
