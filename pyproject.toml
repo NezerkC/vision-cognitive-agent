@@ -36,6 +36,12 @@ dev = [
     "yamllint>=1.35",
 ]
 
+# Build-only tooling, never shipped at runtime (see packaging/build_backend.ps1).
+[dependency-groups]
+build = [
+    "pyinstaller>=6.11",
+]
+
 [tool.ruff]
 target-version = "py311"
 line-length = 120

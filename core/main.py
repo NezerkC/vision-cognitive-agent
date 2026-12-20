@@ -5,7 +5,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping, MutableMapping, Sequence
 
 import yaml
 from dotenv import dotenv_values
@@ -15,7 +15,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from core import paths  # noqa: E402
+from core import __version__, paths  # noqa: E402
 
 # Relayed service output (progress bars, emojis) may not fit the console codec (cp1252 on Windows).
 if hasattr(sys.stdout, "reconfigure"):
@@ -293,9 +293,29 @@ class BrainstemWatchdog:
                 logger.error(f"Failed to terminate [{name.upper()}]: {e}")
 
 
-async def main():
-    use_mock = "--mock" in sys.argv
-    use_multi_process = "--multi-process" in sys.argv
+def version_string() -> str:
+    """Version banner printed by ``--version`` (used by Tauri and CI to smoke-test the binary)."""
+    return f"vision-backend {__version__}"
+
+
+def wants_multi_process(argv: Sequence[str], frozen: bool) -> bool:
+    """True when the multi-process watchdog was requested and can run.
+
+    The watchdog spawns ``python <service>.py`` per service, which a frozen bundle cannot do,
+    so the frozen build always runs the in-process orchestrator.
+    """
+    if "--multi-process" not in argv:
+        return False
+    if frozen:
+        logger.warning("--multi-process is not available in the frozen build; running in-process instead.")
+        return False
+    return True
+
+
+async def main(argv: Sequence[str] | None = None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    use_mock = "--mock" in argv
+    use_multi_process = wants_multi_process(argv, frozen=paths.is_frozen())
 
     if use_multi_process:
         logger.info("Modo multi-proceso seleccionado (--multi-process).")
@@ -335,8 +355,18 @@ async def main():
             await orchestrator.stop()
 
 
-if __name__ == "__main__":
+def cli(argv: Sequence[str] | None = None) -> int:
+    """Process entry point shared by ``python core/main.py`` and the frozen ``vision-backend`` binary."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if "--version" in argv:
+        print(version_string())
+        return 0
     try:
-        asyncio.run(main())
+        asyncio.run(main(argv))
     except KeyboardInterrupt:
         logger.info("Watchdog main thread terminated.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(cli())
