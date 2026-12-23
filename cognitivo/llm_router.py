@@ -10,6 +10,7 @@ import yaml
 from cognitivo import llm_client
 from cognitivo.gestor_modelos_locales import pull_model_if_missing
 from cognitivo.llm_client import ChatCompletionPort, resolve_api_key
+from cognitivo.modelo_vision import HARDWARE_CONFIG_PATH, image_message, resolve_vision_model
 from core import paths
 from core.adapters.confidence import DefaultConfidenceScorer
 from core.basal_ganglia import BasalGanglia
@@ -34,6 +35,8 @@ logger = logging.getLogger("LLMRouter")
 CONFIG_PATH = str(paths.config_path("llm_router.yaml"))
 EFFORT_LEVELS_PATH = str(paths.config_path("effort_levels.json"))
 EMOTIONS_PATH = str(paths.config_path("emotions.json"))
+# Local vision models load slowly on the first image; cloud ones answer well within this.
+VISION_TIMEOUT_SECONDS = 180.0
 
 __all__ = ["LLMRouter", "enrutar_peticion", "resolve_api_key"]
 
@@ -114,24 +117,25 @@ class LLMRouter:
         models_cfg = self.config.get("models", {})
         return models_cfg.get(effort, {})
 
-    async def call_llm(self, effort: str, prompt: str, mock: bool = False) -> tuple[str, str]:
+    async def call_llm(self, effort: str, prompt: str) -> tuple[str, str]:
         """
-        Calls the model for the given effort level. Falls back recursively if it fails.
+        Calls the model for the given effort level. Falls back recursively if it fails, and raises the last
+        error when no model answers.
         With a `cascade` ladder configured for this effort, climbs it cheapest first and escalates only on
         low confidence (provider errors keep using the fallback chain of each rung).
         Returns: (response_text, model_name_used)
         """
         cascade_cfg = (self.config or {}).get("cascade") or {}
         ladder = (cascade_cfg.get("ladders") or {}).get(effort) or cascade_cfg.get("default")
-        bandit = None if mock else self._bandit()
+        bandit = self._bandit()
         task = classify_task(effort, prompt) if bandit else None
-        if ladder and not mock:
+        if ladder:
             threshold = float(cascade_cfg.get("confidence_threshold", _DEFAULT_CONFIDENCE_THRESHOLD))
             return await self._call_cascade(list(ladder), threshold, prompt, task)
         arms = ((self.config.get("basal_ganglia") or {}).get("arms") or {}).get(effort) if bandit else None
         if arms:
             return await self._call_learned(task, effort, list(arms), prompt)
-        text, model, _ = await self._call_entry(effort, prompt, mock)
+        text, model, _ = await self._call_entry(effort, prompt)
         return text, model
 
     def _bandit(self) -> BasalGanglia | None:
@@ -155,17 +159,17 @@ class LLMRouter:
         """Let the bandit pick which admissible entry to try first; the requested entry stays the fallback."""
         chosen = self.basal_ganglia.choose(task, tuple(self._rung(e) for e in arms), self.homeostat.regulate())
         if chosen is None:
-            text, model, _ = await self._call_entry(effort, prompt, False)
+            text, model, _ = await self._call_entry(effort, prompt)
             return text, model
         logger.info(f"Basal ganglia chose '{chosen.name}' for {task}")
         started = time.monotonic()
         try:
-            text, model, response = await self._call_entry(chosen.name, prompt, False)
+            text, model, response = await self._call_entry(chosen.name, prompt)
         except Exception:
             self._observe(task, chosen.name, False)
             if chosen.name == effort:
                 raise
-            text, model, _ = await self._call_entry(effort, prompt, False)
+            text, model, _ = await self._call_entry(effort, prompt)
             return text, model
         own = self._own_model(chosen.name, model)
         confidence = self.confidence.score(response) if own else None
@@ -185,7 +189,7 @@ class LLMRouter:
 
         async def ask(rung: Rung):
             started = time.monotonic()
-            answer = await self._call_entry(rung.name, prompt, False)
+            answer = await self._call_entry(rung.name, prompt)
             latencies[rung.name] = time.monotonic() - started
             return answer
 
@@ -212,7 +216,7 @@ class LLMRouter:
         logger.info(f"Cascade trail: {steps}; stop={result.stop_reason}; max_retries={regulation.max_retries}")
         return result.answer, result.model
 
-    async def _call_entry(self, effort: str, prompt: str, mock: bool) -> tuple[str, str, object]:
+    async def _call_entry(self, effort: str, prompt: str) -> tuple[str, str, object]:
         """One config entry with its provider fallback chain. Returns (text, model_used, raw_response)."""
         model_cfg = self.get_model_config(effort)
         if not model_cfg:
@@ -248,12 +252,6 @@ class LLMRouter:
                         logger.info(f"Emotional override: state '{estado}' forced temperature to 0.0")
         except Exception as e:
             logger.warning(f"Failed to load emotions config: {e}")
-
-        if mock:
-            logger.info(
-                f"[MOCK] Simulating completion for model {model_name} at effort '{effort}' (Temp: {temp}, MaxTokens: {max_tokens})"
-            )
-            return f"Mock response for prompt: '{prompt}' using {model_name} (temperature={temp})", model_name, None
 
         api_base = model_cfg.get("api_base")
         es_local = _is_local(model_name, api_base)
@@ -324,7 +322,7 @@ class LLMRouter:
             if fallback:
                 logger.info(f"Falling back from '{effort}' to '{fallback}'...")
                 try:
-                    return await self._call_entry(fallback, prompt, mock)
+                    return await self._call_entry(fallback, prompt)
                 except Exception as fb_err:
                     logger.warning(f"Fallback '{fallback}' also failed: {fb_err}")
 
@@ -482,29 +480,54 @@ class LLMRouter:
                         request_id = data.get("request_id")
                         prompt = data.get("prompt")
                         effort = data.get("esfuerzo_requerido", "esfuerzo_bajo")
-                        mock = data.get("mock", False)
+                        image_base64 = data.get("image_base64")
 
                         if not request_id or not prompt:
                             logger.error("Received malformed request event.")
                             continue
 
                         # Process prompt asynchronously to not block event loop
-                        asyncio.create_task(self.process_request(writer, request_id, prompt, effort, mock))
+                        asyncio.create_task(self.process_request(writer, request_id, prompt, effort, image_base64))
 
             except Exception as e:
                 logger.error(f"Error in LLM Router loop: {e}. Retrying connection in 5 seconds...")
                 await asyncio.sleep(5)
 
-    async def process_request(self, writer, request_id: str, prompt: str, effort: str, mock: bool):
+    async def call_vision_llm(self, prompt: str, image_base64: str) -> tuple[str, str]:
+        """Sends the prompt and the image to the configured vision model. Raises when it is missing or fails."""
+        vision = resolve_vision_model(HARDWARE_CONFIG_PATH)
+        kwargs = {}
+        if vision.api_base:
+            kwargs["api_base"] = vision.api_base
+        if vision.api_key:
+            kwargs["api_key"] = vision.api_key
+        logger.info(f"Analysing image with vision model {vision.model}")
+        response = await self._complete_recorded(
+            vision.model,
+            _is_local(vision.model, vision.api_base),
+            [image_message(prompt, image_base64)],
+            timeout=VISION_TIMEOUT_SECONDS,
+            **kwargs,
+        )
+        return response.choices[0].message.content, vision.model
+
+    async def process_request(self, writer, request_id: str, prompt: str, effort: str, image_base64: str | None = None):
         try:
-            await self.publish_log(writer, "🤖 [Lóbulo Frontal] Procesando petición en Tren de Información (Grafo)...")
+            if image_base64:
+                # The text graph cannot see images; send them straight to the vision model.
+                response_text, model_used = await self.call_vision_llm(prompt, image_base64)
+            else:
+                await self.publish_log(
+                    writer, "🤖 [Lóbulo Frontal] Procesando petición en Tren de Información (Grafo)..."
+                )
 
-            # Execute StateGraph from orquestador_graph
-            from cognitivo.orquestador_graph import ejecutar_orquestador_graph
+                # Execute StateGraph from orquestador_graph
+                from cognitivo.orquestador_graph import ejecutar_orquestador_graph
 
-            response_text = await ejecutar_orquestador_graph(
-                prompt, request_id, mock, memory_search=self.perform_memory_search, thalamus=self._thalamus()
-            )
+                response_text = await ejecutar_orquestador_graph(
+                    prompt, request_id, memory_search=self.perform_memory_search, thalamus=self._thalamus()
+                )
+                model_used = "LangGraph StateGraph (Orquestador)"
 
             response_event = {
                 "action": "publish",
@@ -512,7 +535,7 @@ class LLMRouter:
                 "data": {
                     "request_id": request_id,
                     "response": response_text,
-                    "model_used": "LangGraph StateGraph (Orquestador)",
+                    "model_used": model_used,
                     "status": "success",
                 },
             }
@@ -538,27 +561,25 @@ class LLMRouter:
 _global_router: LLMRouter | None = None
 
 
-async def enrutar_peticion(prompt: str, esfuerzo: str = "esfuerzo_bajo", mock: bool = False) -> str:
+async def enrutar_peticion(prompt: str, esfuerzo: str = "esfuerzo_bajo") -> str:
     """
     Función módulo-level para llamar al LLM desde cualquier agente.
 
     Args:
         prompt: El texto a enviar al modelo.
         esfuerzo: "esfuerzo_bajo", "esfuerzo_medio", o "esfuerzo_alto".
-        mock: Si True, devuelve una respuesta simulada.
 
     Returns:
         El texto de respuesta del modelo.
+
+    Raises:
+        El error del último modelo intentado cuando ninguno responde; nunca lo devuelve como si fuera la respuesta.
     """
     global _global_router
     if _global_router is None:
         _global_router = LLMRouter()
-    try:
-        respuesta, modelo = await _global_router.call_llm(esfuerzo, prompt, mock=mock)
-        return respuesta
-    except Exception as e:
-        logger.error(f"enrutar_peticion falló: {e}")
-        return f"⚠️ Error al enrutar la petición: {e}"
+    respuesta, _modelo = await _global_router.call_llm(esfuerzo, prompt)
+    return respuesta
 
 
 if __name__ == "__main__":

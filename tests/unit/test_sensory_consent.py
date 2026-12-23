@@ -65,6 +65,16 @@ def test_get_sentidos_permisos_initial_state(isolated_gateway):
         assert item["activo_real"] is True
 
 
+def test_senses_missing_from_the_config_are_shown_as_real(isolated_gateway):
+    client, arr_path, _ = isolated_gateway
+    arr_path.write_text("modos_mock:\n  oido_parietal: true\n", encoding="utf-8")
+
+    permisos = client.get("/api/sentidos/permisos").json()["permisos"]
+
+    assert permisos["oido_parietal"]["activo_real"] is False
+    assert permisos["ejecutor_izquierdo"]["activo_real"] is True
+
+
 def test_post_sentidos_permisos_individual_accept_and_deny(isolated_gateway):
     client, arr_path, published_events = isolated_gateway
 

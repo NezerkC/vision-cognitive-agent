@@ -8,7 +8,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "bundle:windows": "tauri build --config src-tauri/tauri.bundle.conf.json"
+    "bundle:windows": "tauri build --config src-tauri/tauri.bundle.conf.json",
+    "test": "vitest run"
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",
@@ -36,6 +37,7 @@
     "postcss": "^8.5.19",
     "tailwindcss": "^4.3.2",
     "typescript": "~5.8.3",
-    "vite": "^7.0.4"
+    "vite": "^7.0.4",
+    "vitest": "^3.2.7"
   }
 }

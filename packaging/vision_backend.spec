@@ -53,8 +53,8 @@ hiddenimports = [
     *collect_submodules("uvicorn"),
 ]
 
-# Heavy or unused packages present in the dev venv. torch/transformers are imported lazily by
-# BGEM3Embedder, which falls back to hash vectors when they are missing.
+# Heavy or unused packages present in the dev venv. Without torch, BGEM3Embedder runs this build in lexical
+# mode and records it in embedder.json (memoria.lancedb_manager.neural_embeddings_available).
 excludes = [
     "torch",
     "torchvision",

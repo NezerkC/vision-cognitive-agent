@@ -24,12 +24,13 @@ def test_module_imports_without_torch(lancedb_without_torch):
     assert "torch" not in vars(lancedb_without_torch)
 
 
-def test_embedder_falls_back_to_hash_vectors_without_torch(lancedb_without_torch, caplog):
+def test_frozen_embedder_uses_hash_vectors_without_torch(lancedb_without_torch, monkeypatch, caplog):
+    monkeypatch.setattr(lancedb_without_torch, "neural_embeddings_available", lambda: False)
     with caplog.at_level("WARNING", logger="LanceDBManager"):
         embedder = lancedb_without_torch.BGEM3Embedder()
-    assert embedder.force_mock is True
+    assert embedder.model_id == lancedb_without_torch.MOCK_EMBEDDER_ID
     assert embedder.model is None
-    assert any("Falling back" in record.getMessage() for record in caplog.records)
+    assert any("without torch" in record.getMessage() for record in caplog.records)
     vector = embedder.embed_query("hola mundo")
     assert len(vector) == 1024
     assert vector == embedder.embed_query("hola mundo")

@@ -1,14 +1,18 @@
 mod backend_sidecar;
-mod workspace_guard;
+mod workspace;
 
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
 use tauri::{AppHandle, RunEvent, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+use workspace::{
+    describe_command, resolve_existing, resolve_for_write, validate_workspace_root, WorkspaceState,
+    MAX_READ_BYTES,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ExecutionResult {
@@ -17,87 +21,99 @@ pub struct ExecutionResult {
     pub exit_code: i32,
 }
 
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
-/// Workspace root owned by Rust. The WebView can request a change, but only
-/// the user can grant it through a native dialog.
-#[derive(Default)]
-struct WorkspaceState(Mutex<Option<PathBuf>>);
-
-fn current_root(state: &State<'_, WorkspaceState>) -> Result<PathBuf, String> {
-    state
-        .0
-        .lock()
-        .map_err(|_| "Estado del workspace corrupto".to_string())?
-        .clone()
-        .ok_or_else(|| "No hay un workspace autorizado. Selecciona una carpeta de proyecto.".to_string())
-}
-
-/// Shows a native OS confirmation dialog. Scripts in the WebView cannot click it.
-async fn confirm_natively(app: AppHandle, title: String, message: String, ok_label: String) -> Result<bool, String> {
+/// Shows a native OS confirmation dialog. Scripts in the webview cannot click it.
+async fn confirm_natively(
+    app: AppHandle,
+    title: &'static str,
+    message: String,
+    ok_label: &'static str,
+) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         app.dialog()
             .message(message)
             .title(title)
             .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::OkCancelCustom(ok_label, "Cancelar".to_string()))
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                ok_label.into(),
+                "Cancelar".into(),
+            ))
             .blocking_show()
     })
     .await
-    .map_err(|e| format!("No se pudo mostrar el diálogo de confirmación: {}", e))
+    .map_err(|e| format!("No se pudo mostrar la confirmación: {}", e))
 }
 
+/// Opens a folder as the workspace. File and shell commands are confined to it afterwards.
+/// The webview can request a folder, but only the user can grant it, through a native dialog.
 #[tauri::command]
-async fn set_workspace_root(app: AppHandle, state: State<'_, WorkspaceState>, path: String) -> Result<String, String> {
-    let root = workspace_guard::canonical_root(Path::new(&path))?;
-    if current_root(&state).ok().as_deref() == Some(root.as_path()) {
-        return Ok(root.display().to_string());
+async fn set_workspace(
+    app: AppHandle,
+    state: State<'_, WorkspaceState>,
+    path: String,
+) -> Result<String, String> {
+    let root = validate_workspace_root(Path::new(&path))?;
+    let shown = root.display().to_string();
+    if state.root().ok().as_deref() == Some(root.as_path()) {
+        return Ok(shown);
     }
-
     let approved = confirm_natively(
         app,
-        "Vision Studio: acceso al workspace".to_string(),
+        "Vision Studio: acceso al proyecto",
         format!(
             "El agente podrá leer y escribir archivos, y pedir permiso para ejecutar comandos, dentro de:\n\n{}\n\n¿Autorizar esta carpeta?",
-            root.display()
+            shown
         ),
-        "Autorizar".to_string(),
+        "Autorizar",
     )
     .await?;
     if !approved {
-        return Err("Acceso al workspace denegado por el usuario".to_string());
+        return Err("El usuario no autorizó el acceso a la carpeta.".to_string());
     }
-
-    *state.0.lock().map_err(|_| "Estado del workspace corrupto".to_string())? = Some(root.clone());
-    Ok(root.display().to_string())
+    *state
+        .0
+        .lock()
+        .map_err(|_| "Estado del proyecto no disponible.".to_string())? = Some(root);
+    Ok(shown)
 }
 
 #[tauri::command]
-async fn read_file_content(state: State<'_, WorkspaceState>, path: String) -> Result<String, String> {
-    let root = current_root(&state)?;
-    let file_path = workspace_guard::resolve_within(&root, &path)?;
-    if !file_path.is_file() {
-        return Err(format!("El archivo no existe: {}", path));
+async fn read_file_content(
+    state: State<'_, WorkspaceState>,
+    path: String,
+) -> Result<String, String> {
+    let file_path = resolve_existing(&state.root()?, &path)?;
+    let size = fs::metadata(&file_path)
+        .map_err(|e| format!("Error al leer archivo: {}", e))?
+        .len();
+    if size > MAX_READ_BYTES {
+        return Err(format!(
+            "El archivo pesa {} bytes y supera el límite de {} bytes.",
+            size, MAX_READ_BYTES
+        ));
     }
     fs::read_to_string(&file_path).map_err(|e| format!("Error al leer archivo: {}", e))
 }
 
 #[tauri::command]
-async fn write_file_content(state: State<'_, WorkspaceState>, path: String, content: String) -> Result<String, String> {
-    let root = current_root(&state)?;
-    let file_path = workspace_guard::resolve_within(&root, &path)?;
+async fn write_file_content(
+    state: State<'_, WorkspaceState>,
+    path: String,
+    content: String,
+) -> Result<String, String> {
+    let file_path = resolve_for_write(&state.root()?, &path)?;
     if let Some(parent) = file_path.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|e| format!("Error al crear directorios padres: {}", e))?;
-        }
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Error al crear directorios padres: {}", e))?;
     }
     fs::write(&file_path, content).map_err(|e| format!("Error al escribir archivo: {}", e))?;
-    Ok(format!("Archivo guardado correctamente en: {}", file_path.display()))
+    Ok(format!(
+        "Archivo guardado correctamente en: {}",
+        file_path.display()
+    ))
 }
 
+/// Runs a PowerShell command inside the workspace after the user confirms it in a native dialog.
+/// The confirmation happens in Rust so script injected into the webview cannot skip it.
 #[tauri::command]
 async fn execute_powershell_command(
     app: AppHandle,
@@ -105,25 +121,28 @@ async fn execute_powershell_command(
     command: String,
     cwd: Option<String>,
 ) -> Result<ExecutionResult, String> {
-    let root = current_root(&state)?;
-    let work_dir = match cwd.as_deref().map(str::trim) {
-        Some(dir) if !dir.is_empty() => workspace_guard::resolve_within(&root, dir)?,
-        _ => root.clone(),
+    let root = state.root()?;
+    let work_dir = match cwd.filter(|c| !c.trim().is_empty()) {
+        Some(dir) => resolve_existing(&root, &dir)?,
+        None => root,
     };
     if !work_dir.is_dir() {
-        return Err(format!("La carpeta de trabajo no existe: {}", work_dir.display()));
+        return Err(format!(
+            "El directorio de trabajo no es una carpeta: {}",
+            work_dir.display()
+        ));
     }
 
     // Always ask, whatever the permission level chosen in the UI.
     let approved = confirm_natively(
         app,
-        "Vision Studio: ejecutar comando".to_string(),
-        workspace_guard::describe_command(&command, &work_dir),
-        "Ejecutar".to_string(),
+        "Confirmar comando",
+        describe_command(&command, &work_dir),
+        "Ejecutar",
     )
     .await?;
     if !approved {
-        return Err("Comando rechazado por el usuario".to_string());
+        return Err("El usuario rechazó la ejecución del comando.".to_string());
     }
 
     let output = tauri::async_runtime::spawn_blocking(move || {
@@ -149,15 +168,16 @@ async fn web_search_duckduckgo(query: String) -> Result<String, String> {
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
         .build()
         .map_err(|e| e.to_string())?;
-    
-    let res = client.post("https://lite.duckduckgo.com/lite/")
+
+    let res = client
+        .post("https://lite.duckduckgo.com/lite/")
         .form(&[("q", &query)])
         .send()
         .await
         .map_err(|e| e.to_string())?;
 
     let body = res.text().await.map_err(|e| e.to_string())?;
-    
+
     let document = Html::parse_document(&body);
     let snippet_selector = Selector::parse(".result-snippet").unwrap();
 
@@ -197,12 +217,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            greet, 
             web_search_duckduckgo,
+            set_workspace,
             read_file_content,
             write_file_content,
-            execute_powershell_command,
-            set_workspace_root
+            execute_powershell_command
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

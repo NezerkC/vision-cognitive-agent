@@ -31,7 +31,7 @@ class TestGeneratedSkillsDir:
         assert paths.generated_skills_dir() == data_root / "skills_generadas"
 
     def test_skill_exists_checks_generated_and_bundled(self, data_root):
-        assert paths.skill_exists("git_tool.py")  # shipped with the package (resource_dir)
+        assert paths.skill_exists("websearch_tool.py")  # shipped with the package (resource_dir)
         assert not paths.skill_exists("nonexistent_cli_tool.py")
         (data_root / "skills_generadas").mkdir(parents=True)
         (data_root / "skills_generadas" / "nonexistent_cli_tool.py").write_text("", encoding="utf-8")
@@ -170,6 +170,9 @@ class TestCognitiveWrites:
         monkeypatch.setattr(cm, "LANCE_DB_PATH", str(base / "lancedb_cuadernos"))
 
         class FakeEmbedder:
+            model_id = "fake"
+            dimension = 4
+
             def __init__(self, *args, **kwargs):
                 pass
 
