@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import tempfile
 from pathlib import Path
 
 from core import paths
+from core.adapters.atomic_json import write_json_atomic
 from core.domain.basal_ganglia import Posterior, Table
 
 logger = logging.getLogger("BasalGanglia")
@@ -62,17 +61,7 @@ class JsonPosteriorStore:
                 for task, arms in table.items()
             },
         }
-        tmp = None
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=1, sort_keys=True)
-            os.replace(tmp, path)
+            write_json_atomic(path, payload)
         except Exception as e:
             logger.warning(f"Could not save basal ganglia store {path}: {e}")
-            if tmp and os.path.exists(tmp):
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass

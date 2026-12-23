@@ -10,3 +10,21 @@ storage:
     max_capacity_gb: 1500  # 1.5 TB
 
 alert_threshold: 0.85  # Alert if SSD usage > 85%
+
+# Sleep consolidation (docs/neuromimetic_harness.md, section 6): while the system is calm and idle, similar
+# episodes are distilled into facts by the LLM router. Existing memories are never changed. With a cloud model
+# or fallback configured, episode text is sent to that provider. Read at startup.
+consolidation:
+  enabled: false                # opt-in
+  interval_s: 300               # time between gate checks
+  idle_seconds: 600             # no user or sensory activity for this long
+  min_pending: 6                # unconsolidated episodes needed to run
+  max_episodes: 200             # newest pending episodes considered per run
+  similarity_threshold: 0.75    # cosine, against the cluster seed
+  min_cluster_size: 3
+  max_cluster_size: 8
+  max_clusters_per_run: 3       # LLM requests per run
+  max_facts: 3                  # per cluster
+  max_attempts: 3               # failed reflections before a batch is given up
+  retry_backoff_s: 21600        # wait between attempts on the same batch
+  effort: esfuerzo_bajo         # router entry

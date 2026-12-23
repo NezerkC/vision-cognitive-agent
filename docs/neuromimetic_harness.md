@@ -32,7 +32,7 @@ the router silently fell back to the cloud.
 | 3 | Surprise-driven model cascade | prediction error | 2 | **Implemented** |
 | 4 | Learned model/tool selection | basal ganglia | 2 | **Implemented** (models) |
 | 5 | Salience-based context budget | thalamus | 3 | **Implemented** (graph) |
-| 6 | Sleep consolidation | hippocampus | 3 | Planned |
+| 6 | Sleep consolidation | hippocampus | 3 | **Implemented** (facts; no re-tiering) |
 | 7 | Skill library | cerebellum | 4 | Planned |
 | 8 | Safety classifier | amygdala | 4 | Planned |
 
@@ -230,15 +230,62 @@ the router silently fell back to the cloud.
   discriminates. If the regulation disappears between retrieval and synthesis, the widened hits are
   rendered ungated. Truncated items are rendered as plain strings.
 
-## 6. Hippocampus "sleep": consolidation (Phase 3)
+## 6. Hippocampus "sleep": consolidation (implemented)
 
 - **Problem.** `memoria/hipocampo.py` and `memoria/lancedb_manager.py` store episodes, but nothing
   distills them; retrieval degrades as the store grows.
-- **Mechanism.** Background job while calm and idle (homeostasis gates it): cluster recent episodes,
-  reflect into facts (Generative Agents reflection), promote/demote across tiers (MemGPT-style hot,
-  warm, cold per `config/memory_tiering.yaml`).
-- **Acceptance.** Runs only when state is calm; idempotent per episode batch; facts cite source
-  episode IDs.
+- **Mechanism.** While calm and idle, similar episodes are clustered and an LLM reflects each cluster into
+  a few facts that cite them (Generative Agents reflection). **Additive only**: existing rows are never
+  updated, deleted, moved or re-tiered; the store port has no operation that could.
+- **Gate.** Pure `should_sleep(regulation, idle_seconds, pending, config)` in
+  `core/domain/consolidation.py`. All must hold, checked in this order; the first failure is the reason:
+
+  | Condition | Default | Reason when blocked |
+  |-----------|---------|---------------------|
+  | `enabled` | `false` | `disabled` |
+  | state is `calm` | - | `not calm: <state>` |
+  | idle time | >= 600 s | `not idle: ...` |
+  | pending episodes | >= 6 | `too few pending episodes: ...` |
+
+  State and idle time are checked before memory is read, and again before each cluster: a run stops after
+  the current cluster when the state worsens or the user comes back.
+- **Idle signal.** `PinealDaemon.last_activity_timestamp` (user input, transcripts, screen changes), read by
+  `BrainstemOrchestrator.idle_seconds()`. No pineal daemon counts as active.
+- **Clustering.** `cluster(episodes, threshold, min_size, max_size)`: the seed is the unassigned episode with
+  most unassigned neighbors (ties: smallest id) and takes its closest ones. Members are within
+  `similarity_threshold` (cosine 0.75) of the seed, 3 to 8 per cluster; the result does not depend on input
+  order. Loners stay pending. At most the 200 newest pending episodes and 3 clusters per run.
+- **Episodes.** Rows have no id or timestamp column, so an episode id is a hash of `text` + `metadata`
+  (identical rows count once) and "newest" means last inserted, hot tier first, within the last 2000 rows of
+  each tier. Facts and the pineal daemon's `resumen_diario` boilerplate are not episodes.
+- **Facts.** Ordinary `memoria_fractal` rows, so no migration, told apart by their `metadata`:
+  `{"tipo": "consolidated_fact", "source": "consolidation", "fact_id": "fact-<batch key>-<n>",
+  "source_episode_ids": [...], "timestamp": ..., "tier": ...}`. `coordenada_w` is the mean of the sources and
+  picks the tier (>= 70 hot, else cold). **Existing searches return them** next to episodes.
+- **Reflection.** `LLMReflector` calls `enrutar_peticion` (`effort`, default `esfuerzo_bajo`). Episodes go in
+  as an escaped JSON array that the prompt declares to be data. Only `{"facts": [...]}` is accepted; at most 3
+  facts of 500 characters per cluster. Anything else writes nothing.
+- **Idempotency.** The batch key is a hash of the sorted episode ids. An episode is consumed when the journal
+  lists it or a stored fact cites it, so a lost or corrupt journal cannot duplicate facts, and facts the user
+  deletes are not recreated while the journal exists. If stored facts cannot be read, the run stops.
+- **Journal.** `<data dir>/consolidation_journal.json`, written atomically after each cluster:
+  `{"version": 1, "batches": {<key>: [episode ids]}, "failures": {<key>: {"attempts", "last_at"}}}`. A failed
+  batch is retried after 6 h, 3 attempts at most.
+- **Integration.** Config: `consolidation` block of `config/memory_tiering.yaml`, read at startup. The
+  in-process orchestrator registers the supervised "Consolidación" service only when enabled and not in mock
+  mode. One INFO line per run; blocked checks log at DEBUG.
+- **Acceptance.** `tests/unit/test_consolidation.py`: every blocked reason, order-independent clusters, one
+  write over two runs with the journal kept, deleted or corrupt, cited sources, early stop, failed
+  reflections, and unchanged episode rows against a real temporary LanceDB.
+- **Known limits.**
+  - Promotion/demotion across tiers is not done: it needs changes to existing rows.
+  - With a cloud model, or the router's OpenRouter fallback, episode text goes to that provider.
+  - 0.75 is not calibrated on real data. With the hash embedder (`modos_mock.lancedb_manager: true`, the
+    shipped default) similarity is word overlap, so few clusters form.
+  - Facts are not checked against their sources and are not consolidated again. An episode that joins a topic
+    later is only distilled with other new ones, which can repeat a known fact in other words.
+  - Losing the journal resets retry counts. Two orchestrators on one data dir are not coordinated.
+  - `--multi-process` mode does not run it.
 
 ## 7. Cerebellum: skill library (Phase 4)
 
