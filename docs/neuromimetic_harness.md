@@ -31,7 +31,7 @@ the router silently fell back to the cloud.
 | 2 | Homeostasis | hypothalamus | 1 | **Implemented** |
 | 3 | Surprise-driven model cascade | prediction error | 2 | **Implemented** |
 | 4 | Learned model/tool selection | basal ganglia | 2 | **Implemented** (models) |
-| 5 | Salience-based context budget | thalamus | 3 | Planned |
+| 5 | Salience-based context budget | thalamus | 3 | **Implemented** (graph) |
 | 6 | Sleep consolidation | hippocampus | 3 | Planned |
 | 7 | Skill library | cerebellum | 4 | Planned |
 | 8 | Safety classifier | amygdala | 4 | Planned |
@@ -81,7 +81,7 @@ the router silently fell back to the cloud.
 - **Acceptance.** Policy table tests; router tests with fake sensor/LLM prove skip, legacy behavior
   without `memory_gb`, and telemetry feed; health returns valid JSON (`allow_nan=False`).
 - **Known limits.** `max_retries` bounds cascade escalations and `context_tokens` trims message
-  histories (section 3); the salience-based packer of section 5 is still pending.
+  histories (section 3) and bounds the graph's gathered context (section 5).
   Telemetry is per process: under the multi-process watchdog (`core/main.py`) the gateway sees fresh
   resource signals but not the router's call history; the in-process orchestrator
   (`core/orchestrator.py`) shares one homeostat.
@@ -176,14 +176,59 @@ the router silently fell back to the cloud.
   resource-driven changes. Confidence is the heuristic scorer of section 3, not user feedback.
   Prior/decay/reward changes need a restart (the service is built once).
 
-## 5. Thalamus: salience-based context budget (Phase 3)
+## 5. Thalamus: salience-based context budget (implemented)
 
-- **Problem.** `cognitivo/orquestador_graph.py` appends memory hits (fixed `top_n=3`) and tool
-  outputs as `vagones_informacion` with no token budget; under pressure the prompt does not shrink.
-- **Mechanism.** Score candidate context items by salience (similarity, recency, emotional/explicit
-  weight) and pack greedily into `Regulation.context_tokens`.
-- **Acceptance.** Packing never exceeds the budget; higher-salience items always win ties; budget
-  shrinks when the state worsens.
+- **Problem.** `cognitivo/orquestador_graph.py` appended memory hits (fixed `top_n=3`) and tool
+  outputs as `vagones_informacion` with no token budget; under pressure the prompt did not shrink.
+- **Mechanism.** Pure `core/domain/thalamus.py`. A `ContextItem` has id, text, source
+  (`memory|tool|notebook|system`), similarity 0..1, age in seconds, `pinned` flag and emotional weight
+  0..1 (unknown signals are `None`; out-of-range values are clamped, NaN counts as unknown).
+
+  ```
+  salience = sum(w_k * s_k) / sum(w_k)   over known signals k in {similarity, recency, emotion}
+             (= neutral 0.5 when none is known) + pinned_bonus if pinned
+  recency  = 0.5 ** (age_s / half_life_s)
+  ```
+
+  Defaults (`SalienceWeights`): `w_similarity` 0.6, `w_recency` 0.2, `w_emotion` 0.2, `half_life_s`
+  86400 (one day), `pinned_bonus` 1.0. `pack(items, budget, estimator)` is greedy: pinned items first,
+  then higher salience, then fewer tokens, then input order (deterministic). An item that does not fit
+  is skipped (`over_budget`), or truncated to a prefix + `…` when `allow_truncate` is on and at least
+  `min_truncated_tokens` (32) remain. The packed total never exceeds the budget. `PackResult` lists
+  kept items (salience, tokens, rendered text, truncated) and dropped items with their reason.
+- **Budget.** `context_budget = max(0, min(floor(context_tokens * context_share), context_tokens -
+  fixed_tokens))`, where `fixed_tokens` is the estimate of the synthesis prompt without context
+  (personality, emotional line, user turn, instructions). With the default share 0.5: calm 4096,
+  strained 2048, stressed/exhausted 1024 tokens. The estimator is the chars/4 one of section 3.
+- **Integration.** `core/thalamus.py::Thalamus(regulate, config)` is built by `LLMRouter` over its
+  homeostat and passed to `ejecutar_orquestador_graph(thalamus=...)`; its config is re-read from the
+  `thalamus` block of `config/llm_router.yaml` on every request (defaults when absent). With an
+  available regulation:
+  - `nodo_memoria` widens retrieval to `candidate_top_n` (8) and keeps per-hit salience inputs next to
+    the rendered results (not in the prompt): similarity = hit `rrf_score` (else `final_score`/`score`)
+    divided by the best hit's, emotional weight = `coordenada_w / 100`, age from `metadata.timestamp`
+    when present;
+  - `nodo_respuesta` converts every gathered item (memory hits, each web result with rank-based
+    similarity `1 - rank/n`, and tool/status strings as pinned items), packs them and renders only the
+    kept ones in their original structure. One INFO line per pack:
+    `Thalamus [<state>]: kept k/n items (used/budget tokens), dropped d, truncated t`.
+  - Fallback: no thalamus, `enabled: false`, or a regulation that cannot be read -> legacy retrieval
+    (`top_n` 3) and the exact legacy prompt. Mock runs are never gated.
+- **Surface.** `Thalamus.last_pack` (counts, tokens, budget, state, context window) in the router
+  process. Not exposed in `/api/health`: the gateway runs in another process (same limit as section 2's
+  telemetry).
+- **Acceptance.** Property test over 50 random cases (fixed estimator, with and without truncation):
+  the budget is never exceeded and every item is either kept or dropped; higher salience wins; pinned
+  items are kept first when they fit and skipped when they do not; ties are deterministic; a graph run
+  with a calm homeostat keeps all 8 hits while a stressed one keeps fewer (top hit kept); without
+  regulation the prompt is byte-identical to the legacy one.
+- **Known limits.** Token counts are chars/4 estimates of each item's JSON rendering; per-station
+  headers and web-result envelopes are not counted (small, but the real context can exceed the budget
+  by that overhead). Similarity is relative within one retrieval (the best hit is always 1.0), because
+  RRF scores are not calibrated. Memory rows carry no timestamp column, so recency only applies to hits
+  whose metadata has `timestamp`; `coordenada_w` defaults to 100 when saved, so emotional weight rarely
+  discriminates. If the regulation disappears between retrieval and synthesis, the widened hits are
+  rendered ungated. Truncated items are rendered as plain strings.
 
 ## 6. Hippocampus "sleep": consolidation (Phase 3)
 

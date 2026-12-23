@@ -54,3 +54,122 @@ async def test_ejecutar_passes_memory_search_to_graph(monkeypatch):
 
     assert await og.ejecutar_orquestador_graph("hola", "req-2", memory_search=memory_search) == "ok"
     assert captured["config"]["configurable"]["memory_search"] is memory_search
+
+
+# --- Thalamus integration (docs/neuromimetic_harness.md, section 5) ---------------------------------------
+
+import math  # noqa: E402
+
+import cognitivo.llm_router as llm_router  # noqa: E402
+from core.domain.homeostasis import AffectiveState, Regulation  # noqa: E402
+from core.domain.thalamus import ThalamusConfig  # noqa: E402
+from core.thalamus import Thalamus  # noqa: E402
+
+
+def _regulation(state, context_tokens):
+    return Regulation(
+        allow_local=True,
+        max_local_model_gb=math.inf,
+        context_tokens=context_tokens,
+        max_retries=1,
+        state=state,
+        intensity=0.0,
+    )
+
+
+def _hits(n):
+    return [
+        {
+            "text": f"recuerdo-{i} " + "m" * 1000,
+            "rrf_score": 0.03 - i * 0.001,
+            "final_score": 0.2,
+            "coordenada_w": 50.0,
+            "metadata": {"filename": f"f{i}.md"},
+        }
+        for i in range(n)
+    ]
+
+
+async def _run_graph(monkeypatch, thalamus):
+    prompts, top_ns = [], []
+
+    async def fake_enrutar(prompt, esfuerzo="esfuerzo_medio"):
+        prompts.append(prompt)
+        return "respuesta"
+
+    async def memory_search(request_id, query, emotion_filter="neutral", **kwargs):
+        top_ns.append(kwargs.get("top_n"))
+        return _hits(kwargs.get("top_n") or 3)
+
+    monkeypatch.setattr(llm_router, "enrutar_peticion", fake_enrutar)
+    answer = await og.ejecutar_orquestador_graph(
+        "qué recuerdo de ayer", "req-9", memory_search=memory_search, thalamus=thalamus
+    )
+    assert answer == "respuesta"
+    return prompts[-1], top_ns
+
+
+def _kept(prompt, n=8):
+    return sum(f"recuerdo-{i} " in prompt for i in range(n))
+
+
+@pytest.mark.asyncio
+async def test_graph_keeps_fewer_context_items_when_stressed(monkeypatch):
+    calm = Thalamus(lambda: _regulation(AffectiveState.CALM, 8192))
+    stressed = Thalamus(lambda: _regulation(AffectiveState.STRESSED, 2048))
+
+    calm_prompt, calm_top_n = await _run_graph(monkeypatch, calm)
+    stressed_prompt, _ = await _run_graph(monkeypatch, stressed)
+
+    assert calm_top_n == [ThalamusConfig().candidate_top_n]
+    assert _kept(calm_prompt) == 8
+    assert 0 < _kept(stressed_prompt) < _kept(calm_prompt)
+    assert stressed.last_pack["budget_tokens"] < calm.last_pack["budget_tokens"]
+    # The most relevant hits survive the squeeze.
+    assert "recuerdo-0 " in stressed_prompt
+
+
+@pytest.mark.asyncio
+async def test_graph_without_regulation_builds_the_same_prompt_as_before(monkeypatch):
+    def broken():
+        raise RuntimeError("no homeostat")
+
+    legacy_prompt, legacy_top_n = await _run_graph(monkeypatch, None)
+    broken_prompt, _ = await _run_graph(monkeypatch, Thalamus(broken))
+
+    assert legacy_top_n == [None]
+    assert _kept(legacy_prompt) == 3
+    assert broken_prompt == legacy_prompt
+
+
+@pytest.mark.asyncio
+async def test_disabled_thalamus_config_keeps_legacy_retrieval(monkeypatch):
+    disabled = Thalamus(lambda: _regulation(AffectiveState.STRESSED, 2048), ThalamusConfig(enabled=False))
+
+    disabled_prompt, top_n = await _run_graph(monkeypatch, disabled)
+    legacy_prompt, _ = await _run_graph(monkeypatch, None)
+
+    assert top_n == [None]
+    assert disabled_prompt == legacy_prompt
+
+
+@pytest.mark.asyncio
+async def test_pinned_tool_output_survives_packing(monkeypatch):
+    thalamus = Thalamus(lambda: _regulation(AffectiveState.STRESSED, 2048))
+    vagones = [
+        {"estacion": "memoria", "resultado": [{"fichero": "a", "texto": "m" * 8000, "score": 1.0}]},
+        {"estacion": "herramientas", "resultado": "Emoción actualizada a alegría"},
+    ]
+    prompts = []
+
+    async def fake_enrutar(prompt, esfuerzo="esfuerzo_medio"):
+        prompts.append(prompt)
+        return "ok"
+
+    monkeypatch.setattr(llm_router, "enrutar_peticion", fake_enrutar)
+    await og.nodo_respuesta(
+        _state(vagones_informacion=vagones, ruta_planeada=[]), {"configurable": {"thalamus": thalamus}}
+    )
+
+    assert "Emoción actualizada a alegría" in prompts[0]
+    assert "m" * 8000 not in prompts[0]

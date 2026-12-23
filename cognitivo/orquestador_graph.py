@@ -2,14 +2,19 @@ import json
 import logging
 import operator
 import os
+import time
 from collections.abc import Awaitable, Callable
-from typing import Annotated, TypedDict
+from typing import TYPE_CHECKING, Annotated, TypedDict
 
 import yaml
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, StateGraph
 
 from core import paths
+from core.domain.thalamus import ContextItem, PackResult, SourceKind
+
+if TYPE_CHECKING:
+    from core.thalamus import Thalamus
 
 # Setup logger
 logger = logging.getLogger("OrquestadorGraph")
@@ -128,12 +133,20 @@ async def nodo_memoria(state: EstadoAgente, config: RunnableConfig) -> dict:
     # Injected by the caller (LLMRouter.perform_memory_search). Importing a router global here does not work:
     # llm_router runs as __main__, so `import cognitivo.llm_router` would load a second copy whose global is None.
     memory_search = (config or {}).get("configurable", {}).get("memory_search")
+    thalamus = _active_thalamus(config)
+    if thalamus is not None and not thalamus.available():
+        thalamus = None  # no regulation to pack against: keep legacy retrieval
 
     if memory_search is not None:
         current_emotion = _get_current_emotion()
         logger.info(f"Querying memory semantic search for: '{input_usuario}' with emotion_filter='{current_emotion}'")
 
-        results = await memory_search(request_id, input_usuario, emotion_filter=current_emotion)
+        if thalamus is not None:
+            # Widen retrieval so salience has candidates to choose from; the packer trims them to the budget.
+            top_n = thalamus.config.candidate_top_n
+            results = await memory_search(request_id, input_usuario, emotion_filter=current_emotion, top_n=top_n)
+        else:
+            results = await memory_search(request_id, input_usuario, emotion_filter=current_emotion)
         formatted_results = []
         if results:
             for r in results:
@@ -144,10 +157,10 @@ async def nodo_memoria(state: EstadoAgente, config: RunnableConfig) -> dict:
                         "score": r.get("score", 1.0),
                     }
                 )
-        return {
-            "vagones_informacion": [{"estacion": "memoria", "resultado": formatted_results}],
-            "ruta_planeada": nueva_ruta,
-        }
+        vagon = {"estacion": "memoria", "resultado": formatted_results}
+        if thalamus is not None:
+            vagon["senales"] = [_memory_signals(r) for r in results or []]  # not rendered: salience inputs only
+        return {"vagones_informacion": [vagon], "ruta_planeada": nueva_ruta}
 
     return {
         "vagones_informacion": [{"estacion": "memoria", "resultado": "No database search engine active."}],
@@ -259,7 +272,7 @@ async def nodo_web(state: EstadoAgente) -> dict:
 
 
 # Node 5: Respuesta (Synthesizes final answer)
-async def nodo_respuesta(state: EstadoAgente) -> dict:
+async def nodo_respuesta(state: EstadoAgente, config: RunnableConfig = None) -> dict:
     logger.info("--- NODO RESPUESTA ---")
     input_usuario = state["input_usuario"]
     mock = state.get("mock", False)
@@ -290,6 +303,11 @@ async def nodo_respuesta(state: EstadoAgente) -> dict:
         except Exception:
             pass
 
+    thalamus = _active_thalamus(config)
+    if thalamus is not None and not mock:  # mock answers ignore the context
+        fixed_text = _synthesis_prompt(personality_prompt, emotions_str, "", input_usuario)
+        vagones = _gate_vagones(vagones, thalamus, thalamus.estimator(fixed_text), time.time())
+
     # Compile gathered context from vagones_informacion
     context_str = ""
     for v in vagones:
@@ -303,7 +321,17 @@ async def nodo_respuesta(state: EstadoAgente) -> dict:
 
     from cognitivo.llm_router import enrutar_peticion
 
-    synthesis_prompt = (
+    synthesis_prompt = _synthesis_prompt(personality_prompt, emotions_str, context_str, input_usuario)
+
+    try:
+        final_answer = await enrutar_peticion(synthesis_prompt, esfuerzo="esfuerzo_medio")
+        return {"respuesta_final": final_answer}
+    except Exception as e:
+        return {"respuesta_final": f"Error al sintetizar respuesta: {str(e)}"}
+
+
+def _synthesis_prompt(personality_prompt: str, emotions_str: str, context_str: str, input_usuario: str) -> str:
+    return (
         f"{personality_prompt}\n\n"
         f"Estado Emocional Actual: {emotions_str}\n"
         f"Datos e Información recolectados por los Lóbulos de Visión OS:\n{context_str}\n\n"
@@ -311,11 +339,86 @@ async def nodo_respuesta(state: EstadoAgente) -> dict:
         "Genera tu respuesta final de ingeniería colaborativa en base a los datos recolectados. Responde directamente en español."
     )
 
-    try:
-        final_answer = await enrutar_peticion(synthesis_prompt, esfuerzo="esfuerzo_medio")
-        return {"respuesta_final": final_answer}
-    except Exception as e:
-        return {"respuesta_final": f"Error al sintetizar respuesta: {str(e)}"}
+
+# --- Thalamus: salience-based context gating (docs/neuromimetic_harness.md, section 5) ---------------------
+
+
+def _active_thalamus(config: RunnableConfig | None) -> "Thalamus | None":
+    thalamus = (config or {}).get("configurable", {}).get("thalamus")
+    return thalamus if thalamus is not None and thalamus.active else None
+
+
+def _memory_signals(hit: dict) -> dict:
+    meta = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
+    relevance = hit.get("rrf_score", hit.get("final_score", hit.get("score")))
+    return {"relevance": relevance, "coordenada_w": hit.get("coordenada_w"), "timestamp": meta.get("timestamp")}
+
+
+def _number(value) -> float | None:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def _render(value) -> str:
+    return value if isinstance(value, str) else json.dumps(value, indent=2, ensure_ascii=False)
+
+
+def _vagon_items(vi: int, vagon: dict, now: float) -> list[ContextItem]:
+    estacion, res = vagon.get("estacion"), vagon.get("resultado", "")
+    if isinstance(res, list):
+        signals = vagon.get("senales") or []
+        relevance = [_number((signals[j] if j < len(signals) else {}).get("relevance")) for j in range(len(res))]
+        top = max((r for r in relevance if r is not None and r > 0), default=None)
+        items = []
+        for j, element in enumerate(res):
+            s = signals[j] if j < len(signals) else {}
+            w, ts = _number(s.get("coordenada_w")), _number(s.get("timestamp"))
+            items.append(
+                ContextItem(
+                    id=f"{vi}:{j}",
+                    text=_render(element),
+                    source=SourceKind.MEMORY if estacion == "memoria" else SourceKind.TOOL,
+                    similarity=relevance[j] / top if top and relevance[j] is not None else None,
+                    age_s=max(now - ts, 0.0) if ts is not None else None,
+                    emotional_weight=w / 100.0 if w is not None else None,
+                )
+            )
+        return items
+    if isinstance(res, dict) and isinstance(res.get("results"), list):
+        n = len(res["results"])  # web results arrive ranked: similarity by rank
+        return [
+            ContextItem(id=f"{vi}:{j}", text=_render(e), source=SourceKind.TOOL, similarity=1.0 - j / n)
+            for j, e in enumerate(res["results"])
+        ]
+    kind = SourceKind.TOOL if estacion == "herramientas" else SourceKind.SYSTEM
+    return [ContextItem(id=f"{vi}", text=_render(res), source=kind, pinned=True)]  # tool results / status lines
+
+
+def _gate_vagones(vagones: list, thalamus: "Thalamus", fixed_tokens: int, now: float) -> list:
+    """Keep only the context items the thalamus admits; the legacy list is returned when it cannot gate."""
+    items = [item for vi, v in enumerate(vagones) for item in _vagon_items(vi, v, now)]
+    result: PackResult | None = thalamus.gate(items, fixed_tokens)
+    if result is None:
+        return vagones
+    kept = {p.item.id: p for p in result.kept}
+
+    def pick(key: str, original):
+        packed = kept.get(key)
+        return original if packed is None or not packed.truncated else packed.text
+
+    gated = []
+    for vi, v in enumerate(vagones):
+        res = v.get("resultado", "")
+        if isinstance(res, list):
+            res = [pick(f"{vi}:{j}", e) for j, e in enumerate(res) if f"{vi}:{j}" in kept]
+        elif isinstance(res, dict) and isinstance(res.get("results"), list):
+            results = [pick(f"{vi}:{j}", e) for j, e in enumerate(res["results"]) if f"{vi}:{j}" in kept]
+            res = {**res, "results": results}
+        elif f"{vi}" in kept:
+            res = pick(f"{vi}", res)
+        else:
+            continue
+        gated.append({"estacion": v.get("estacion"), "resultado": res})
+    return gated
 
 
 # Conditional routing edge
@@ -403,11 +506,14 @@ async def ejecutar_orquestador_graph(
     request_id: str,
     mock: bool = False,
     memory_search: Callable[..., Awaitable[list]] | None = None,
+    thalamus: "Thalamus | None" = None,
 ) -> str:
     """
     Executes the compiled StateGraph with the given input and returns the final answer.
 
-    memory_search: async (request_id, query, emotion_filter=...) -> list of memory hits, used by nodo_memoria.
+    memory_search: async (request_id, query, emotion_filter=..., [top_n=...]) -> list of memory hits, used by
+    nodo_memoria. top_n is passed only when an active thalamus gates the context.
+    thalamus: packs gathered context into the homeostatic token budget; None keeps the legacy prompt.
     """
     initial_state = {
         "input_usuario": input_usuario,
@@ -419,7 +525,7 @@ async def ejecutar_orquestador_graph(
     }
     try:
         final_state = await orquestador_graph.ainvoke(
-            initial_state, config={"configurable": {"memory_search": memory_search}}
+            initial_state, config={"configurable": {"memory_search": memory_search, "thalamus": thalamus}}
         )
         return final_state.get("respuesta_final", "Error: No se produjo respuesta final.")
     except Exception as e:

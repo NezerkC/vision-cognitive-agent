@@ -79,3 +79,17 @@ strategies:
 #   decay: 0.98              # discount towards the prior per update (~50 outcomes of memory per arm)
 #   persist_every: 5         # write the store every N outcomes
 #   reward: {latency_slo_s: 15, w_success: 0.2, w_latency: 0.3, w_confidence: 0.5}
+# Thalamus (docs/neuromimetic_harness.md, section 5): memory hits and tool outputs are packed by salience into
+# context_share x homeostasis context_tokens (calm 8192, strained 4096, stressed/exhausted 2048) before the
+# graph builds its prompt. Defaults apply when the block is absent; `enabled: false` restores legacy context.
+thalamus:
+  enabled: false             # opt-in, like the cascade and the bandit
+  context_share: 0.5         # rest of the window: fixed prompt + user turn + answer
+  candidate_top_n: 8         # memory hits retrieved while packing (legacy retrieval: 3)
+  allow_truncate: false      # truncate an item that does not fit instead of skipping it
+  weights:
+    w_similarity: 0.6
+    w_recency: 0.2
+    w_emotion: 0.2
+    half_life_s: 86400       # recency halves every day
+    pinned_bonus: 1.0

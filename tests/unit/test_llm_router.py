@@ -419,3 +419,61 @@ async def test_mock_calls_bypass_the_basal_ganglia(monkeypatch):
     assert model == "openai/large"
     assert llm.calls == []
     assert bg.store.saves == 0
+
+
+# --- Thalamus wiring (docs/neuromimetic_harness.md, section 5) --------------------------------------------
+
+import json  # noqa: E402
+
+
+class _BrokerWriter:
+    def __init__(self, router=None):
+        self.router = router
+        self.sent = []
+
+    def write(self, data):
+        message = json.loads(data.decode("utf-8"))
+        self.sent.append(message)
+        request_id = message.get("data", {}).get("request_id")
+        if self.router is not None and request_id in self.router.pending_searches:
+            self.router.pending_searches[request_id].set_result([])
+
+    async def drain(self):
+        pass
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("top_n", "expected"), [(None, 3), (8, 8)])
+async def test_memory_search_requests_top_n(monkeypatch, top_n, expected):
+    router, _, _ = _router(monkeypatch, 32.0, _FakeLLM())
+    router.active_writer = _BrokerWriter(router)
+
+    kwargs = {} if top_n is None else {"top_n": top_n}
+    assert await router.perform_memory_search("req-1", "hola", **kwargs) == []
+    assert router.active_writer.sent[0]["data"]["top_n"] == expected
+
+
+@pytest.mark.unit
+async def test_process_request_passes_a_thalamus_built_from_config(monkeypatch):
+    import cognitivo.orquestador_graph as og
+
+    captured = []
+
+    async def fake_graph(prompt, request_id, mock=False, memory_search=None, thalamus=None):
+        captured.append(None if thalamus is None else (thalamus, thalamus.config))
+        return "ok"
+
+    monkeypatch.setattr(og, "ejecutar_orquestador_graph", fake_graph)
+    router, _, _ = _router(monkeypatch, 32.0, _FakeLLM())
+
+    router.config = {"thalamus": {"context_share": 0.25}}
+    await router.process_request(_BrokerWriter(), "req-1", "hola", "esfuerzo_bajo", False)
+    router.config = {"thalamus": {"enabled": False}}
+    await router.process_request(_BrokerWriter(), "req-2", "hola", "esfuerzo_bajo", False)
+    router.config = {}
+    await router.process_request(_BrokerWriter(), "req-3", "hola", "esfuerzo_bajo", False)
+
+    assert captured[0][1].context_share == 0.25
+    assert captured[0][0].regulate() == router.homeostat.regulate()
+    assert captured[1] is None
+    assert captured[2][1].context_share == 0.5

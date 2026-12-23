@@ -18,8 +18,10 @@ from core.domain.basal_ganglia import classify_task
 from core.domain.cascade import CascadeResult, Outcome, Rung
 from core.domain.context_budget import fit_messages
 from core.domain.homeostasis import Setpoints, local_skip_reason
+from core.domain.thalamus import ThalamusConfig
 from core.homeostasis import Homeostat, get_default_homeostat
 from core.ports.confidence import ConfidenceScorer
+from core.thalamus import Thalamus
 
 # Configure logging
 logging.basicConfig(
@@ -74,6 +76,7 @@ class LLMRouter:
         self.last_cascade: CascadeResult | None = None  # cheap to inspect: rung trail of the last cascade
         self.config = {}
         self.pending_searches = {}  # request_id -> asyncio.Future
+        self.thalamus = Thalamus(self.homeostat.regulate)  # config refreshed per request from `thalamus`
         self.load_config()
 
     def load_config(self):
@@ -376,6 +379,11 @@ class LLMRouter:
         )
         return response
 
+    def _thalamus(self) -> Thalamus | None:
+        """Context gate for the graph (section 5); ``thalamus.enabled: false`` turns it off."""
+        self.thalamus.config = ThalamusConfig.from_mapping((self.config or {}).get("thalamus"))
+        return self.thalamus if self.thalamus.active else None
+
     async def publish_log(self, writer, message: str):
         event = {"action": "publish", "topic": "canal.sistema.contexto_actual", "data": {"contexto": message}}
         try:
@@ -384,9 +392,12 @@ class LLMRouter:
         except Exception as e:
             logger.error(f"Failed to publish log: {e}")
 
-    async def perform_memory_search(self, request_id: str, query: str, emotion_filter: str = "neutral") -> list:
+    async def perform_memory_search(
+        self, request_id: str, query: str, emotion_filter: str = "neutral", top_n: int | None = None
+    ) -> list:
         """
         Publishes a search request to the LanceDB manager and awaits the response.
+        top_n defaults to 3; the graph widens it only when the thalamus packs the results into a budget.
         """
         if not hasattr(self, "active_writer") or not self.active_writer:
             logger.warning("No active broker connection for memory search.")
@@ -402,7 +413,7 @@ class LLMRouter:
                 "action": "buscar",
                 "request_id": request_id,
                 "query": query,
-                "top_n": 3,
+                "top_n": top_n or 3,
                 "emotion_filter": emotion_filter,
             },
         }
@@ -492,7 +503,7 @@ class LLMRouter:
             from cognitivo.orquestador_graph import ejecutar_orquestador_graph
 
             response_text = await ejecutar_orquestador_graph(
-                prompt, request_id, mock, memory_search=self.perform_memory_search
+                prompt, request_id, mock, memory_search=self.perform_memory_search, thalamus=self._thalamus()
             )
 
             response_event = {
