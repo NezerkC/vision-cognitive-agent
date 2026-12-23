@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import sys
+from datetime import timedelta
 
 import lancedb
 import pyarrow as pa
@@ -145,8 +146,9 @@ class LanceDBManager:
             os.makedirs(self.db_path, exist_ok=True)
             os.makedirs(self.cold_db_path, exist_ok=True)
 
-            self.db = lancedb.connect(self.db_path)
-            self.cold_db = lancedb.connect(self.cold_db_path)
+            # Several managers open these stores; without a zero interval each one keeps reading its own snapshot.
+            self.db = lancedb.connect(self.db_path, read_consistency_interval=timedelta(0))
+            self.cold_db = lancedb.connect(self.cold_db_path, read_consistency_interval=timedelta(0))
 
             # Setup BGE-M3 Embedding Client
             self.embedder = BGEM3Embedder(force_mock=mock_embedder)
@@ -305,7 +307,8 @@ class LanceDBManager:
                 )
 
             # Save rows to designated LanceDB tier table
-            target_table = self.table if tier == "hot" else (self.cold_table or self.table)
+            # Compare with None: an empty LanceDB table is falsy.
+            target_table = self.table if tier == "hot" or self.cold_table is None else self.cold_table
             target_table.add(rows)
             logger.info(f"Successfully saved {len(chunks)} chunks to {tier.upper()} table.")
 

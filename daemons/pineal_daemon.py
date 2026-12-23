@@ -27,6 +27,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("PinealDaemon")
 
+COLD_W_THRESHOLD = 50.0  # hot memories below this weight move to the cold tier
+_FADED_FILTER = f"coordenada_w < {COLD_W_THRESHOLD}"
+_KEY_COLUMNS = (
+    "text",
+    "metadata",
+    "coordenada_x",
+    "coordenada_y",
+    "coordenada_z",
+    "coordenada_w",
+    "escala_magnitud",
+)
+
+
+def _row_key(row: dict[str, Any]) -> tuple:
+    return tuple(row[column] for column in _KEY_COLUMNS)
+
 
 class PinealDaemon:
     """
@@ -64,36 +80,30 @@ class PinealDaemon:
 
     async def run_consolidation(self) -> dict[str, Any]:
         """
-        Consolidates short-term memory: transfers items between Hot (SSD/RAM) and Cold (HDD)
-        tier based on W weight and age decay.
+        Moves hot rows whose W is below COLD_W_THRESHOLD to the cold tier: copied first, then deleted from hot.
+
+        Rows already in cold are not copied again, so an interrupted move is completed by the next cycle.
+        There is no row id, so the delete uses the same W filter as the read. Nothing awaits in between, and new
+        rows below the hot routing threshold (70) are stored in the cold tier directly.
         """
         logger.info("🧠 Executing short-term memory consolidation...")
-        consolidated_count = 0
+        hot, cold = self.db_manager.table, self.db_manager.cold_table
+        if hot is None or cold is None:
+            return {"status": "error", "consolidated_items": 0, "detail": "Memory tiers not initialized."}
         try:
-            if self.db_manager.table is not None:
-                # Scan hot table rows
-                df = self.db_manager.table.to_pandas()
-                for _, row in df.iterrows():
-                    cw = float(row.get("coordenada_w", 100.0))
-                    # Items with low W decay move to Cold tier
-                    if cw < 50.0 and self.db_manager.cold_table is not None:
-                        row_dict = {
-                            "vector": list(row.get("vector", [])),
-                            "text": row.get("text", ""),
-                            "coordenada_x": float(row.get("coordenada_x", 0.0)),
-                            "coordenada_y": float(row.get("coordenada_y", 0.0)),
-                            "coordenada_z": float(row.get("coordenada_z", 0.0)),
-                            "coordenada_w": cw,
-                            "escala_magnitud": str(row.get("escala_magnitud", "KB")),
-                            "metadata": str(row.get("metadata", "{}")),
-                        }
-                        self.db_manager.cold_table.add([row_dict])
-                        consolidated_count += 1
+            faded = hot.search().where(_FADED_FILTER).limit(None).to_arrow().to_pylist()
+            if faded:
+                stored = {_row_key(r) for r in cold.search().select(list(_KEY_COLUMNS)).limit(None).to_list()}
+                missing = [r for r in faded if _row_key(r) not in stored]
+                if missing:
+                    cold.add(missing)
+                hot.delete(_FADED_FILTER)
         except Exception as e:
             logger.error(f"Error during memory consolidation: {e}")
+            return {"status": "error", "consolidated_items": 0, "detail": str(e)}
 
-        logger.info(f"Memory consolidation complete: {consolidated_count} items migrated to Cold Tier.")
-        return {"status": "success", "consolidated_items": consolidated_count}
+        logger.info(f"Memory consolidation complete: {len(faded)} items moved to Cold Tier.")
+        return {"status": "success", "consolidated_items": len(faded)}
 
     async def generate_context_summary(self) -> str:
         """
