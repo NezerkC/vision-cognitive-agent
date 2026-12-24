@@ -17,8 +17,8 @@ def test_calcular_distancia_4d():
 
 @pytest.fixture
 def isolated_memory(tmp_path, monkeypatch):
-    """The memory stores use relative paths; run from a temp dir so tests never touch the real memoria_activa."""
-    monkeypatch.chdir(tmp_path)
+    """Each test gets its own memory store."""
+    monkeypatch.setenv("VISION_DATA_DIR", str(tmp_path))
     return tmp_path
 
 
