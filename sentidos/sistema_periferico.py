@@ -120,6 +120,7 @@ class PerifericoGateway:
                                     "canal.cognitivo.entrada",
                                     "canal.cognitivo.peticion",
                                     "canal.cognitivo.respuesta",
+                                    "canal.seguridad.permiso_sentidos",
                                     "system",
                                 ],
                             }
@@ -724,6 +725,243 @@ async def save_config_arranque(request: Request):
         await gateway.publish_event("system", {"action": "reload_arranque", "timestamp": time.time()})
         return {"status": "success", "message": "Startup configuration saved."}
     except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+# ---------------------------------------------------------------------------
+# Sensory Consent Gate (Permisos de Activación de Sentidos Periféricos)
+# ---------------------------------------------------------------------------
+
+PERIPHERAL_SENSES_META: dict[str, dict[str, str]] = {
+    "vision_parietal": {
+        "nombre": "Visión Parietal",
+        "descripcion": "Captura de pantalla y cámara web en tiempo real",
+        "riesgo": "medio",
+    },
+    "oido_parietal": {
+        "nombre": "Oído Parietal",
+        "descripcion": "Escucha por micrófono y transcripción de voz",
+        "riesgo": "medio",
+    },
+    "habla_parietal": {
+        "nombre": "Habla Parietal",
+        "descripcion": "Síntesis de voz (TTS) por altavoces del sistema",
+        "riesgo": "bajo",
+    },
+    "ejecutor_izquierdo": {
+        "nombre": "Ejecutor Izquierdo",
+        "descripcion": "Control autónomo de mouse, teclado y ejecución local",
+        "riesgo": "alto",
+    },
+}
+
+_sensory_consent_state: dict[str, str] = {sense: "pending" for sense in PERIPHERAL_SENSES_META}
+
+
+def _load_arranque_config() -> tuple[str, dict]:
+    arr_path = os.path.join(PROJECT_ROOT, "config", "arranque.yaml")
+    defaults = {
+        "modos_mock": {
+            "vision_parietal": False,
+            "oido_parietal": True,
+            "imaginacion_occipital": True,
+            "ejecutor_izquierdo": True,
+            "lancedb_manager": True,
+            "protocolo_intriga": True,
+            "habla_parietal": True,
+        }
+    }
+    if os.path.exists(arr_path):
+        try:
+            with open(arr_path, encoding="utf-8") as f:
+                cfg = yaml.safe_load(f) or {}
+            if "modos_mock" not in cfg or not isinstance(cfg["modos_mock"], dict):
+                cfg["modos_mock"] = dict(defaults["modos_mock"])
+            return arr_path, cfg
+        except Exception as e:
+            logger.error(f"Error loading arranque.yaml: {e}")
+    return arr_path, defaults
+
+
+def _build_sensory_permissions_snapshot() -> dict:
+    _, cfg = _load_arranque_config()
+    modos_mock = cfg.get("modos_mock", {})
+    permisos = {}
+    pendientes = []
+
+    for sense_key, meta in PERIPHERAL_SENSES_META.items():
+        is_mock = bool(modos_mock.get(sense_key, True))
+        consent = _sensory_consent_state.get(sense_key, "pending")
+        requires_approval = consent == "pending"
+        if requires_approval:
+            pendientes.append(sense_key)
+        permisos[sense_key] = {
+            "sentido": sense_key,
+            "nombre": meta["nombre"],
+            "descripcion": meta["descripcion"],
+            "riesgo": meta["riesgo"],
+            "estado": consent,
+            "requiere_aprobacion": requires_approval,
+            "mock": is_mock,
+            "activo_real": not is_mock,
+        }
+
+    return {
+        "status": "success",
+        "permisos": permisos,
+        "pendientes": pendientes,
+        "requiere_consentimiento": len(pendientes) > 0,
+    }
+
+
+@app.get("/api/sentidos/permisos")
+async def get_sentidos_permisos():
+    """
+    Returns the current consent status of peripheral senses, whether each sense
+    requires user approval (pending, accepted, denied), and its active/mock state
+    from config/arranque.yaml.
+    """
+    try:
+        return _build_sensory_permissions_snapshot()
+    except Exception as e:
+        logger.error(f"Error reading sensory permissions: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+@app.post("/api/sentidos/permisos")
+async def post_sentidos_permisos(request: Request):
+    """
+    Accepts {"sentido": "<sense_key>" | "todos", "decision": "accept" | "deny"}.
+    Updates the consent state, updates config/arranque.yaml (modos_mock[sentido] = (decision != "accept")),
+    and publishes an event on the broker (canal.seguridad.permiso_sentidos and system) + broadcasts to WebSockets.
+    """
+    try:
+        body = await request.json()
+        sentido = str(body.get("sentido", "")).strip()
+        raw_decision = str(body.get("decision", "")).strip().lower()
+
+        if raw_decision in ("accept", "accepted", "aceptar", "allow"):
+            decision = "accept"
+        elif raw_decision in ("deny", "denied", "denegar", "reject"):
+            decision = "deny"
+        else:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": "Decisión inválida. Use 'accept' o 'deny'."},
+            )
+
+        if sentido == "todos":
+            target_senses = list(PERIPHERAL_SENSES_META.keys())
+        elif sentido in PERIPHERAL_SENSES_META:
+            target_senses = [sentido]
+        else:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "error",
+                    "message": f"Sentido inválido: '{sentido}'. Válidos: {list(PERIPHERAL_SENSES_META.keys())} o 'todos'.",
+                },
+            )
+
+        arr_path, cfg = _load_arranque_config()
+        modos_mock = cfg.setdefault("modos_mock", {})
+
+        new_consent_status = "accepted" if decision == "accept" else "denied"
+        new_mock_value = decision != "accept"
+
+        for s in target_senses:
+            _sensory_consent_state[s] = new_consent_status
+            modos_mock[s] = new_mock_value
+
+        os.makedirs(os.path.dirname(arr_path), exist_ok=True)
+        with open(arr_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(cfg, f, default_flow_style=False)
+
+        snapshot = _build_sensory_permissions_snapshot()
+        event_payload = {
+            "action": "permiso_actualizado",
+            "sentido": sentido,
+            "decision": decision,
+            "estado": new_consent_status,
+            "permisos": snapshot["permisos"],
+            "pendientes": snapshot["pendientes"],
+            "requiere_consentimiento": snapshot["requiere_consentimiento"],
+            "timestamp": time.time(),
+        }
+
+        await gateway.publish_event("canal.seguridad.permiso_sentidos", event_payload)
+        await gateway.publish_event(
+            "system",
+            {
+                "action": "reload_arranque",
+                "sentido": sentido,
+                "decision": decision,
+                "timestamp": time.time(),
+            },
+        )
+        await gateway.broadcast_to_websockets({"topic": "canal.seguridad.permiso_sentidos", "data": event_payload})
+
+        return {
+            **snapshot,
+            "sentido": sentido,
+            "decision": decision,
+            "message": f"Permisos actualizados para '{sentido}' ({decision}).",
+        }
+    except Exception as e:
+        logger.error(f"Error updating sensory permissions: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+@app.post("/api/sentidos/solicitar_permiso")
+async def solicitar_permiso_sentidos(request: Request):
+    """
+    Broadcasts a real-time permission request notification over WebSocket
+    (topic: "canal.seguridad.permiso_sentidos") so when the system starts or a sense
+    wants to activate in real mode, the user receives an interactive prompt.
+    """
+    try:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+
+        sentido = str(body.get("sentido", "todos")).strip() or "todos"
+        motivo = str(body.get("motivo", "Activación de sentidos periféricos en modo real solicitada por el sistema."))
+
+        if sentido == "todos":
+            for s in PERIPHERAL_SENSES_META:
+                _sensory_consent_state[s] = "pending"
+        elif sentido in PERIPHERAL_SENSES_META:
+            _sensory_consent_state[sentido] = "pending"
+        else:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": f"Sentido inválido: '{sentido}'."},
+            )
+
+        snapshot = _build_sensory_permissions_snapshot()
+        event_payload = {
+            "action": "solicitud_permiso",
+            "sentido": sentido,
+            "motivo": motivo,
+            "permisos": snapshot["permisos"],
+            "pendientes": snapshot["pendientes"],
+            "requiere_consentimiento": snapshot["requiere_consentimiento"],
+            "timestamp": time.time(),
+        }
+
+        await gateway.publish_event("canal.seguridad.permiso_sentidos", event_payload)
+        await gateway.broadcast_to_websockets({"topic": "canal.seguridad.permiso_sentidos", "data": event_payload})
+
+        return {
+            **snapshot,
+            "action": "solicitud_permiso",
+            "sentido": sentido,
+            "motivo": motivo,
+            "message": "Solicitud de permiso transmitida a los clientes conectados.",
+        }
+    except Exception as e:
+        logger.error(f"Error requesting sensory permission: {e}")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
