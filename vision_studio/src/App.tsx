@@ -15,6 +15,7 @@ const CognitiveEditor = React.lazy(() => import('./components/Editor/CognitiveEd
 const IntegratedTerminal = React.lazy(() => import('./components/Terminal/IntegratedTerminal'));
 const Radar3D = React.lazy(() => import('./components/Memory/Radar3D'));
 const AgentsSynapticView = React.lazy(() => import('./components/Agents/AgentsSynapticView'));
+const ModelFinderView = React.lazy(() => import('./components/Models/ModelFinderView'));
 
 export default function App() {
   const isSettingsOpen = useSettingsStore((state) => state.isSettingsModalOpen);
@@ -54,6 +55,10 @@ export default function App() {
                   {activeSidebarTab === 'agents' ? (
                     <Suspense fallback={<div className="editor-placeholder">Cargando Mapa Cerebral Sináptico...</div>}>
                       <AgentsSynapticView />
+                    </Suspense>
+                  ) : activeSidebarTab === 'models' ? (
+                    <Suspense fallback={<div className="editor-placeholder">Cargando buscador de modelos...</div>}>
+                      <ModelFinderView />
                     </Suspense>
                   ) : (
                     <Suspense fallback={<div className="editor-placeholder">Cargando Editor...</div>}>

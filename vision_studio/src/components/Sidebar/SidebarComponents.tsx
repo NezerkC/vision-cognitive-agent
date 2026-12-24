@@ -2,6 +2,7 @@ import FileTree from './FileTree';
 import ProjectManager from './ProjectManager';
 import SidebarChat from './SidebarChat';
 import NotebooksView from '../Notebooks/NotebooksView';
+import HardwareSidebar from '../Models/HardwareSidebar';
 import { useSettingsStore } from '../../stores/useSettingsStore';
 import { Search, ChevronRight, Check, X } from 'lucide-react';
 
@@ -20,6 +21,7 @@ export default function SidebarComponents() {
       case 'git': return 'CONTROL DE VERSIONES';
       case 'extensions': return 'EXTENSIONES';
       case 'agents': return 'PLAN DE AGENTES';
+      case 'models': return 'MODELOS';
       case 'chat': return 'CHAT CON IA';
       default: return 'EXPLORADOR';
     }
@@ -139,6 +141,8 @@ export default function SidebarComponents() {
             </div>
           </div>
         )}
+
+        {activeTab === 'models' && <HardwareSidebar />}
 
         {activeTab === 'notebooks' && (
           <div className="absolute inset-0 max-w-full overflow-hidden">
