@@ -13,6 +13,17 @@ import yaml
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from core import paths
+from core.adapters.ingest_audit import JsonlIngestAudit
+from core.domain.ingest_gate import (
+    DUPLICATE,
+    Discard,
+    IngestConfig,
+    closest,
+    content_id,
+    normalize_text,
+    split_duplicates,
+)
+from core.ports.ingest import IngestAuditPort
 
 # Configure logging
 logging.basicConfig(
@@ -212,6 +223,9 @@ class LanceDBManager:
         self.port = port
         self.db_path = _resolve_storage_path(DEFAULT_HOT_PATH)
         self.cold_db_path = _resolve_storage_path(DEFAULT_COLD_PATH)
+        self.ingest = IngestConfig()
+        self.ingest_audit: IngestAuditPort = JsonlIngestAudit()
+        self._save_lock = asyncio.Lock()  # two copies arriving together must not both pass the duplicate check
         self.load_config()
         self.db = None
         self.cold_db = None
@@ -224,6 +238,7 @@ class LanceDBManager:
         try:
             with open(paths.config_path("memory_tiering.yaml"), encoding="utf-8") as f:
                 config = yaml.safe_load(f)
+            self.ingest = IngestConfig.from_mapping(config.get("ingestion"))
             storage_cfg = config.get("storage", {})
             self.db_path = _resolve_storage_path(storage_cfg.get("ssd_hot", {}).get("path", DEFAULT_HOT_PATH))
             self.cold_db_path = _resolve_storage_path(storage_cfg.get("hdd_cold", {}).get("path", DEFAULT_COLD_PATH))
@@ -357,8 +372,53 @@ class LanceDBManager:
                 logger.error(f"Error in LanceDB loop: {e}. Reconnecting in 5 seconds...")
                 await asyncio.sleep(5)
 
+    def _stored_texts(self, chunks: list[str], tables: list) -> set[str]:
+        """Which of these exact texts are already stored in any of the tables."""
+        where = f"text IN ({', '.join(sql_string_literal(c) for c in dict.fromkeys(chunks))})"
+        return {
+            text
+            for table in tables
+            for text in table.search().where(where).select(["text"]).limit(None).to_arrow()["text"].to_pylist()
+        }
+
+    def _similar_texts(self, vector: list[float], tables: list, limit: int = 5) -> list[str]:
+        """Texts of the nearest stored vectors: the candidates to compare word by word."""
+        return [
+            text
+            for table in tables
+            for text in table.search(vector).select(["text", "_distance"]).limit(limit).to_arrow()["text"].to_pylist()
+        ]
+
+    async def _run_check(self, check, *args, default):
+        """Run a gate lookup off the event loop. The gate fails open: losing a memory is worse than repeating it."""
+        try:
+            return await asyncio.get_running_loop().run_in_executor(None, check, *args)
+        except Exception as e:
+            logger.warning(f"Ingestion check failed, storing without it: {e}")
+            return default
+
+    async def _split_stored(self, chunks: list[str], tables: list) -> tuple[list[str], list[str]]:
+        """Split chunks into (new, already stored); everything is new when the gate is off."""
+        if not self.ingest.enabled:
+            return chunks, []
+        return split_duplicates(chunks, await self._run_check(self._stored_texts, chunks, tables, default=set()))
+
+    async def _chunk_metadata(self, chunk: str, vector: list[float], meta: dict) -> dict:
+        """The metadata of a chunk, marked when a stored memory is almost the same."""
+        if not self.ingest.enabled:
+            return meta
+        tables = [t for t in (self.table, self.cold_table) if t is not None]
+        candidates = await self._run_check(self._similar_texts, vector, tables, default=[])
+        near = closest(chunk, candidates, self.ingest.near_duplicate_threshold)
+        if near is None:
+            return meta
+        return {**meta, "near_duplicate_of": content_id(near[0]), "near_duplicate_similarity": round(near[1], 3)}
+
     async def handle_guardar(self, writer, data: dict) -> bool:
-        """Chunk, embed and store a memory in the hot or cold tier. Returns whether anything was saved."""
+        """Clean, chunk, embed and store a memory in the hot or cold tier.
+
+        Returns whether the memory is in the store, which is also true when an exact copy already was.
+        """
         try:
             text = data.get("text", "")
             meta = data.get("metadata", {})
@@ -377,13 +437,26 @@ class LanceDBManager:
 
             tier = meta.get("tier", "hot" if coord_w >= 70.0 else "cold")
 
+            if text and self.ingest.enabled:
+                text = normalize_text(text)
             if not text:
                 logger.warning("Attempted to save empty text. Skipped.")
                 return False
 
             # Chunk document using LangChain RecursiveCharacterTextSplitter
             chunks = self.text_splitter.split_text(text)
-            logger.info(f"Splitting text into {len(chunks)} chunks for database insertion ({tier.upper()} tier).")
+
+            # Save rows to designated LanceDB tier table
+            # An empty LanceDB table is falsy (len 0), so test for None explicitly.
+            to_hot = tier == "hot" or self.cold_table is None
+            target_table = self.table if to_hot else self.cold_table
+            if target_table is None:
+                raise RuntimeError("Memory tables are not initialized.")
+
+            # A copy only counts in the same tier or a hotter one: a cold original must not swallow a copy that now
+            # carries more weight.
+            tables = [t for t in ((self.table,) if to_hot else (self.table, self.cold_table)) if t is not None]
+            chunks, duplicates = await self._split_stored(chunks, tables)
 
             rows = []
             loop = asyncio.get_running_loop()
@@ -398,17 +471,23 @@ class LanceDBManager:
                         "coordenada_z": coord_z,
                         "coordenada_w": coord_w,
                         "escala_magnitud": escala,
-                        "metadata": json.dumps(meta),
+                        "metadata": json.dumps(await self._chunk_metadata(chunk, vector, meta)),
                     }
                 )
 
-            # Save rows to designated LanceDB tier table
-            # An empty LanceDB table is falsy (len 0), so test for None explicitly.
-            target_table = self.table if tier == "hot" or self.cold_table is None else self.cold_table
-            if target_table is None:
-                raise RuntimeError("Memory tables are not initialized.")
-            target_table.add(rows)
-            logger.info(f"Successfully saved {len(chunks)} chunks to {tier.upper()} table.")
+            if rows:
+                # Embedding is slow and runs unlocked, so a copy may have been stored meanwhile: check again.
+                async with self._save_lock:
+                    new, late = await self._split_stored(chunks, tables)
+                    if late:
+                        rows = [row for row in rows if row["text"] in new]
+                        duplicates += late
+                    if rows:
+                        target_table.add(rows)
+
+            if duplicates:
+                await self._report_duplicates(writer, duplicates, meta)
+            logger.info(f"Saved {len(rows)} chunks to {tier.upper()} table ({len(duplicates)} already stored).")
             return True
 
         except Exception as e:
@@ -416,6 +495,13 @@ class LanceDBManager:
             if writer:
                 await self.publish_error(writer, f"Guardar failed: {str(e)}")
             return False
+
+    async def _report_duplicates(self, writer, duplicates: list[str], meta: dict) -> None:
+        """No discard is silent: each one goes to the audit file and, with a broker, to the bus."""
+        ids = [content_id(chunk) for chunk in duplicates]
+        self.ingest_audit.record([Discard(i, DUPLICATE, meta) for i in ids])
+        if writer:
+            await self._publish(writer, "canal.memoria.descartada", {"reason": DUPLICATE, "content_ids": ids})
 
     async def buscar_hibrido_rrf_impl(
         self,
@@ -678,14 +764,17 @@ class LanceDBManager:
                     pass
 
     async def publish_error(self, writer, error_msg: str):
+        await self._publish(writer, "canal.memoria.error", {"error": error_msg})
+
+    async def _publish(self, writer, topic: str, data: dict) -> None:
         if not writer:
             return
         try:
-            error_event = {"action": "publish", "topic": "canal.memoria.error", "data": {"error": error_msg}}
-            writer.write((json.dumps(error_event) + "\n").encode("utf-8"))
+            event = {"action": "publish", "topic": topic, "data": data}
+            writer.write((json.dumps(event) + "\n").encode("utf-8"))
             await writer.drain()
         except Exception as e:
-            logger.error(f"Failed to publish error to broker: {e}")
+            logger.error(f"Failed to publish to {topic}: {e}")
 
 
 if __name__ == "__main__":

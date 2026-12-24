@@ -28,3 +28,9 @@ consolidation:
   max_attempts: 3               # failed reflections before a batch is given up
   retry_backoff_s: 21600        # wait between attempts on the same batch
   effort: esfuerzo_bajo         # router entry
+
+# Ingestion gate (docs/neuromimetic_harness.md, section 9): cleans text before it is stored and skips exact copies
+# of stored memories. Every skipped copy is listed in <data dir>/ingest_audit.jsonl. Read at startup.
+ingestion:
+  enabled: true
+  near_duplicate_threshold: 0.8 # 0..1; similar memories are still stored, marked with near_duplicate_of

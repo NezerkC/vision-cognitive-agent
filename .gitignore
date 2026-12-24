@@ -21,6 +21,7 @@ memoria_activa/
 archivo_profundo/
 basal_ganglia.json
 consolidation_journal.json
+ingest_audit.jsonl*
 
 # PyInstaller output (packaging/build_backend.ps1)
 /build/
