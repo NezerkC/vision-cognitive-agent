@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { useSettingsStore } from '../../stores/useSettingsStore';
-import { Files, Search, GitBranch, Blocks, MessageSquare, Settings, BookOpen, Kanban } from 'lucide-react';
+import { Files, Search, GitBranch, Blocks, MessageSquare, Settings, BookOpen, Kanban, Cpu } from 'lucide-react';
 
 export default function ActivityBar() {
   const setSettingsOpen = useSettingsStore((state) => state.setSettingsModalOpen);
@@ -52,6 +52,13 @@ export default function ActivityBar() {
         title="Plan de Agentes (Kanban)"
       >
         <Kanban size={22} strokeWidth={1.5} />
+      </button>
+      <button 
+        className={`act-btn ${activeTab === 'models' && isSidebarVisible ? 'active' : ''}`} 
+        onClick={() => handleTabClick('models')}
+        title="Modelos para tu PC"
+      >
+        <Cpu size={22} strokeWidth={1.5} />
       </button>
       <button 
         className={`act-btn ${activeTab === 'search' && isSidebarVisible ? 'active' : ''}`} 

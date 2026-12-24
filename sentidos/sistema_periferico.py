@@ -31,6 +31,7 @@ from core.homeostasis import get_default_homeostat
 from memoria.lancedb_manager import read_embedder_id
 from sentidos.credenciales import guardar_credencial, leer_credenciales_enmascaradas
 from sentidos.limites_subida import read_upload_limited
+from sentidos.rutas_modelos import router as model_finder_router
 from sentidos.seguridad_local import accept_local_websocket, install_local_origin_guards
 
 # Configure logging
@@ -46,6 +47,7 @@ app = FastAPI(title="Vision OS - Sistema Nervioso Periférico Gateway")
 
 # Only local origins (GUI, Vision Studio) may read responses or change state; see sentidos/seguridad_local.py
 install_local_origin_guards(app)
+app.include_router(model_finder_router)
 
 # Directory configurations. Read-only assets come from resource_dir(); everything written lives under data_dir().
 # Nothing here touches the filesystem at import time: the install dir may be read-only (Program Files).
