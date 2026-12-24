@@ -35,6 +35,7 @@ the router silently fell back to the cloud.
 | 6 | Sleep consolidation | hippocampus | 3 | **Implemented** (facts; no re-tiering) |
 | 7 | Skill library | cerebellum | 4 | Planned |
 | 8 | Safety classifier | amygdala | 4 | Planned |
+| 9 | Ingestion gate | habituation (sensory cortex) | - | **Implemented** (cleaning, exact copies) |
 
 ---
 
@@ -304,3 +305,33 @@ the router silently fell back to the cloud.
   `core/ports/safety_guard.py` port, with the phrase list kept as a fast pre-filter.
 - **Acceptance.** Labeled eval set with precision/recall targets; classifier failure fails closed for
   destructive actions only.
+
+## 9. Ingestion gate: habituation (implemented)
+
+- **Problem.** Nothing checked what entered memory: the same text was stored again every time it arrived.
+- **Mechanism.** `LanceDBManager.handle_guardar` is the write path shared by the bus, `Cerebelo` and
+  `memoria/cargador_datasets.py`. Before storing, it:
+  1. **Normalizes** (`normalize_text`): Unicode NFC, line endings, control characters, trailing spaces and runs of
+     blank lines. Case, inner spacing and indentation are kept because they matter in code.
+  2. **Skips exact copies**, chunk by chunk. A copy counts only in the same tier or a hotter one, so a copy that
+     now carries more weight than its cold original is stored.
+  3. **Marks near copies** but stores them: "at 15" and "at 16" are different facts. The 5 nearest vectors are
+     compared by Jaccard similarity of character shingles; from 0.8 the row metadata gets `near_duplicate_of`
+     (a hash of the similar text) and `near_duplicate_similarity`. Nothing reads the mark yet.
+- **The store is the only index.** Copies are looked up in LanceDB, not in a side list that could go stale, so a
+  memory the user deletes can be saved again. MinHash LSH would need such a list and a new dependency.
+- **Fails open.** If a check fails the memory is stored: losing one is worse than repeating it.
+- **Audit.** Every skipped chunk is a line of `<data dir>/ingest_audit.jsonl` (`at`, `reason`, `content_id` and the
+  metadata of the copy, never its text), rotated at 5 MB with one old file kept. With a broker it is also
+  published on `canal.memoria.descartada`.
+- **Config.** `ingestion` block of `config/memory_tiering.yaml`: `enabled` (default `true`) and
+  `near_duplicate_threshold`.
+- **Acceptance.** `tests/unit/test_ingest_gate.py`, most of it against a real temporary LanceDB.
+- **Known limits.**
+  - A skipped copy's metadata (source, description, emotion) is only in the audit, so searches filtered by it do
+    not find the stored row.
+  - Rows stored before the gate are not cleaned or merged. Consolidated facts (section 6) and notebook sources
+    use other write paths.
+  - Two managers saving the same text at the same instant can both store it: the lock is per manager.
+  - 0.8 is not calibrated on real data.
+  - Not done: boilerplate removal, quality and personal-data filters, novelty.
