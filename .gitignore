@@ -19,6 +19,8 @@ logs/
 config/.health_status.json
 memoria_activa/
 archivo_profundo/
+basal_ganglia.json
+consolidation_journal.json
 
 # PyInstaller output (packaging/build_backend.ps1)
 /build/

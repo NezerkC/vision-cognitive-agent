@@ -9,6 +9,7 @@ import logging
 import os
 import signal
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -18,13 +19,19 @@ from cognitivo.contexto_derecho import ContextoDerecho
 from cognitivo.ejecutor_izquierdo import EjecutorIzquierdo
 
 # Service Imports
-from cognitivo.llm_router import LLMRouter
+from cognitivo.llm_router import LLMRouter, enrutar_peticion
 from cognitivo.protocolo_intriga import ProtocoloIntriga
 from cognitivo.web_search import WebSearchDaemon
 from core import paths
+from core.adapters.consolidation_journal import JsonConsolidationJournal
 from core.adapters.event_bus_inmemory import AsyncInMemoryEventBus
 from core.adapters.event_bus_tcp_bridge import TCPEventBusBridge
+from core.adapters.lance_consolidation import LanceConsolidationStore
+from core.adapters.llm_reflector import LLMReflector
 from core.amigdala import Amigdala
+from core.consolidation import Consolidator
+from core.domain.consolidation import ConsolidationConfig
+from core.homeostasis import get_default_homeostat
 from daemons.pineal_daemon import PinealDaemon
 from memoria.hipocampo import Hipocampo
 from memoria.lancedb_manager import LanceDBManager
@@ -60,6 +67,7 @@ class BrainstemOrchestrator:
         self.tcp_bridge: TCPEventBusBridge | None = None
         self.tasks: list[asyncio.Task] = []
         self.should_run = True
+        self.pineal: PinealDaemon | None = None  # set while running; its idle timer gates consolidation
 
         # Project directory resolution
         script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -83,6 +91,32 @@ class BrainstemOrchestrator:
         if self.use_mock:
             return True
         return self.modos_mock.get(service_key, True)
+
+    def idle_seconds(self) -> float:
+        """Time since the pineal daemon last saw user or sensory activity (0 when it is not running)."""
+        return time.time() - self.pineal.last_activity_timestamp if self.pineal else 0.0
+
+    @staticmethod
+    def _consolidation_config() -> ConsolidationConfig:
+        """`consolidation` block of memory_tiering.yaml; disabled when missing or unreadable."""
+        try:
+            with open(paths.config_path("memory_tiering.yaml"), encoding="utf-8") as f:
+                return ConsolidationConfig.from_mapping((yaml.safe_load(f) or {}).get("consolidation"))
+        except Exception as e:
+            logger.warning(f"Consolidation disabled, could not read memory_tiering.yaml: {e}")
+            return ConsolidationConfig()
+
+    def _consolidator(self, lancedb_mgr, config: ConsolidationConfig) -> Consolidator:
+        store = LanceConsolidationStore(lancedb_mgr)
+        return Consolidator(
+            source=store,
+            facts=store,
+            journal=JsonConsolidationJournal(),
+            reflector=LLMReflector(lambda prompt: enrutar_peticion(prompt, config.effort)),
+            regulate=get_default_homeostat().regulate,
+            idle_seconds=self.idle_seconds,
+            config=config,
+        )
 
     async def start(self) -> None:
         """
@@ -143,7 +177,11 @@ class BrainstemOrchestrator:
 
             return run_server()
 
-        return [
+        def pineal() -> Awaitable[None]:
+            self.pineal = PinealDaemon(port=port, is_mock=lancedb_mock)
+            return self.pineal.run()
+
+        services: list[tuple[str, ServiceFactory]] = [
             ("Router Frontal", lambda: LLMRouter(port=port).run()),
             ("LanceDB Daemon", lambda: lancedb_mgr.run()),
             ("Hipocampo", lambda: Hipocampo(port=port).run()),
@@ -158,9 +196,13 @@ class BrainstemOrchestrator:
                 "Imaginación Occipital",
                 lambda: ImaginacionOccipital(port=port, force_mock=mock("imaginacion_occipital")).run(),
             ),
-            ("Pineal Daemon", lambda: PinealDaemon(port=port, is_mock=lancedb_mock).run()),
+            ("Pineal Daemon", pineal),
             ("Sistema Periférico", gateway),
         ]
+        consolidation = self._consolidation_config()
+        if consolidation.enabled and not self.use_mock:
+            services.append(("Consolidación", lambda: self._consolidator(lancedb_mgr, consolidation).run_forever()))
+        return services
 
     async def _supervise(self, name: str, factory: ServiceFactory) -> None:
         """Runs a service, restarting it with a fresh coroutine after it crashes or exits."""

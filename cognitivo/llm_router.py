@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import sys
+import time
 
 import yaml
 
@@ -10,6 +11,17 @@ from cognitivo import llm_client
 from cognitivo.gestor_modelos_locales import pull_model_if_missing
 from cognitivo.llm_client import ChatCompletionPort, resolve_api_key
 from core import paths
+from core.adapters.confidence import DefaultConfidenceScorer
+from core.basal_ganglia import BasalGanglia
+from core.cascade import run_cascade
+from core.domain.basal_ganglia import classify_task
+from core.domain.cascade import CascadeResult, Outcome, Rung
+from core.domain.context_budget import fit_messages
+from core.domain.homeostasis import Setpoints, local_skip_reason
+from core.domain.thalamus import ThalamusConfig
+from core.homeostasis import Homeostat, get_default_homeostat
+from core.ports.confidence import ConfidenceScorer
+from core.thalamus import Thalamus
 
 # Configure logging
 logging.basicConfig(
@@ -25,14 +37,46 @@ EMOTIONS_PATH = str(paths.config_path("emotions.json"))
 
 __all__ = ["LLMRouter", "enrutar_peticion", "resolve_api_key"]
 
+_LOCAL_HOSTS = ("localhost:11434", "localhost:1234", "127.0.0.1:11434", "127.0.0.1:1234")
+_DEFAULT_CONFIDENCE_THRESHOLD = 0.6
+
+
+class LocalModelSkippedError(RuntimeError):
+    """Homeostasis vetoed a local model; handled like a failure for fallback, but not recorded as one."""
+
+
+def _is_local(model_name: str, api_base: str | None) -> bool:
+    return model_name.startswith("ollama/") or any(h in (api_base or "").lower() for h in _LOCAL_HOSTS)
+
+
+def _as_gb(value) -> float | None:
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        logger.warning(f"Ignoring invalid memory_gb value: {value!r}")
+        return None
+
 
 class LLMRouter:
-    def __init__(self, host: str = "127.0.0.1", port: int = 5000, llm: ChatCompletionPort | None = None):
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 5000,
+        llm: ChatCompletionPort | None = None,
+        homeostat: Homeostat | None = None,
+        confidence: ConfidenceScorer | None = None,
+        basal_ganglia: BasalGanglia | None = None,
+    ):
         self.host = host
         self.port = port
         self._llm = llm
+        self.homeostat = homeostat or get_default_homeostat()
+        self.confidence = confidence or DefaultConfidenceScorer()
+        self.basal_ganglia = basal_ganglia  # built lazily from config when `basal_ganglia.enabled`
+        self.last_cascade: CascadeResult | None = None  # cheap to inspect: rung trail of the last cascade
         self.config = {}
         self.pending_searches = {}  # request_id -> asyncio.Future
+        self.thalamus = Thalamus(self.homeostat.regulate)  # config refreshed per request from `thalamus`
         self.load_config()
 
     def load_config(self):
@@ -42,6 +86,9 @@ class LLMRouter:
             logger.info("Configuration loaded successfully.")
         except Exception as e:
             logger.error(f"Failed to load router config: {e}")
+        homeostasis_cfg = (self.config or {}).get("homeostasis")
+        if homeostasis_cfg:
+            self.homeostat.setpoints = Setpoints.from_mapping(homeostasis_cfg.get("setpoints"))
         self.benchmarks = {}
         try:
             benchmark_path = str(paths.config_path("model_benchmarks.json"))
@@ -70,8 +117,103 @@ class LLMRouter:
     async def call_llm(self, effort: str, prompt: str, mock: bool = False) -> tuple[str, str]:
         """
         Calls the model for the given effort level. Falls back recursively if it fails.
+        With a `cascade` ladder configured for this effort, climbs it cheapest first and escalates only on
+        low confidence (provider errors keep using the fallback chain of each rung).
         Returns: (response_text, model_name_used)
         """
+        cascade_cfg = (self.config or {}).get("cascade") or {}
+        ladder = (cascade_cfg.get("ladders") or {}).get(effort) or cascade_cfg.get("default")
+        bandit = None if mock else self._bandit()
+        task = classify_task(effort, prompt) if bandit else None
+        if ladder and not mock:
+            threshold = float(cascade_cfg.get("confidence_threshold", _DEFAULT_CONFIDENCE_THRESHOLD))
+            return await self._call_cascade(list(ladder), threshold, prompt, task)
+        arms = ((self.config.get("basal_ganglia") or {}).get("arms") or {}).get(effort) if bandit else None
+        if arms:
+            return await self._call_learned(task, effort, list(arms), prompt)
+        text, model, _ = await self._call_entry(effort, prompt, mock)
+        return text, model
+
+    def _bandit(self) -> BasalGanglia | None:
+        """The basal ganglia when `basal_ganglia.enabled` is set in config; ``None`` keeps legacy routing."""
+        cfg = (self.config or {}).get("basal_ganglia") or {}
+        if not cfg.get("enabled"):
+            return None
+        if self.basal_ganglia is None:
+            self.basal_ganglia = BasalGanglia.from_config(cfg)
+        return self.basal_ganglia
+
+    def _observe(self, task: str, arm: str, success: bool, latency_s=None, confidence=None) -> None:
+        value = self.basal_ganglia.observe(task, arm, success, latency_s, confidence)
+        logger.info(f"Basal ganglia: {task} -> {arm} reward {value:.2f}")
+
+    def _own_model(self, entry: str, model: str | None) -> bool:
+        """An arm only earns credit when its own model answered, not its fallback chain."""
+        return model == (self.get_model_config(entry) or {}).get("model")
+
+    async def _call_learned(self, task: str, effort: str, arms: list[str], prompt: str) -> tuple[str, str]:
+        """Let the bandit pick which admissible entry to try first; the requested entry stays the fallback."""
+        chosen = self.basal_ganglia.choose(task, tuple(self._rung(e) for e in arms), self.homeostat.regulate())
+        if chosen is None:
+            text, model, _ = await self._call_entry(effort, prompt, False)
+            return text, model
+        logger.info(f"Basal ganglia chose '{chosen.name}' for {task}")
+        started = time.monotonic()
+        try:
+            text, model, response = await self._call_entry(chosen.name, prompt, False)
+        except Exception:
+            self._observe(task, chosen.name, False)
+            if chosen.name == effort:
+                raise
+            text, model, _ = await self._call_entry(effort, prompt, False)
+            return text, model
+        own = self._own_model(chosen.name, model)
+        confidence = self.confidence.score(response) if own else None
+        self._observe(task, chosen.name, own, time.monotonic() - started, confidence)
+        return text, model
+
+    def _rung(self, effort: str) -> Rung:
+        cfg = self.get_model_config(effort) or {}
+        local = _is_local(cfg.get("model") or "", cfg.get("api_base"))
+        return Rung(effort, local=local, memory_gb=_as_gb(cfg.get("memory_gb")))
+
+    async def _call_cascade(
+        self, ladder: list[str], threshold: float, prompt: str, task: str | None = None
+    ) -> tuple[str, str]:
+        """With ``task`` the basal ganglia picks the starting rung; cheaper rungs below it are not tried."""
+        latencies: dict[str, float] = {}
+
+        async def ask(rung: Rung):
+            started = time.monotonic()
+            answer = await self._call_entry(rung.name, prompt, False)
+            latencies[rung.name] = time.monotonic() - started
+            return answer
+
+        regulation = self.homeostat.regulate()
+        rungs = tuple(self._rung(e) for e in ladder)
+        chosen = self.basal_ganglia.choose(task, rungs, regulation) if task else None
+        if chosen is not None:
+            logger.info(f"Basal ganglia starts the cascade at '{chosen.name}' for {task}")
+            rungs = rungs[rungs.index(chosen) :]
+        try:
+            result = await run_cascade(rungs, threshold, regulation, ask, self.confidence.score)
+        except Exception:
+            if chosen is not None:
+                self._observe(task, chosen.name, False)
+            raise
+        if chosen is not None:
+            first = next(a for a in result.trail if a.rung == chosen.name)
+            own = first.outcome is Outcome.ANSWERED and self._own_model(chosen.name, first.model)
+            self._observe(task, chosen.name, own, latencies.get(chosen.name), first.confidence if own else None)
+        self.last_cascade = result
+        steps = " -> ".join(
+            f"{a.rung}({a.outcome.value}{'' if a.confidence is None else f' {a.confidence:.2f}'})" for a in result.trail
+        )
+        logger.info(f"Cascade trail: {steps}; stop={result.stop_reason}; max_retries={regulation.max_retries}")
+        return result.answer, result.model
+
+    async def _call_entry(self, effort: str, prompt: str, mock: bool) -> tuple[str, str, object]:
+        """One config entry with its provider fallback chain. Returns (text, model_used, raw_response)."""
         model_cfg = self.get_model_config(effort)
         if not model_cfg:
             raise ValueError(f"No configuration found for effort level: {effort}")
@@ -111,37 +253,41 @@ class LLMRouter:
             logger.info(
                 f"[MOCK] Simulating completion for model {model_name} at effort '{effort}' (Temp: {temp}, MaxTokens: {max_tokens})"
             )
-            return f"Mock response for prompt: '{prompt}' using {model_name} (temperature={temp})", model_name
+            return f"Mock response for prompt: '{prompt}' using {model_name} (temperature={temp})", model_name, None
+
+        api_base = model_cfg.get("api_base")
+        es_local = _is_local(model_name, api_base)
+        skip_reason = None
+        if es_local:
+            skip_reason = local_skip_reason(self.homeostat.regulate(), _as_gb(model_cfg.get("memory_gb")))
+            if skip_reason:
+                logger.warning(f"Homeostasis skipped local model {model_name}: {skip_reason}")
 
         # Ensure local model is downloaded if it is an Ollama model
-        if model_name.startswith("ollama/"):
+        if model_name.startswith("ollama/") and not skip_reason:
             pulled_ok = await pull_model_if_missing(model_name, mock=False)
             if not pulled_ok:
                 logger.warning(f"Failed to verify local model '{model_name}' presence.")
 
-        api_base = model_cfg.get("api_base")
         api_key = resolve_api_key(model_cfg.get("api_key"))
 
-        logger.info(
-            f"Attempting LLM call using model: {model_name} (Effort: {effort}, Temp: {temp}, MaxTokens: {max_tokens})"
-        )
+        if not skip_reason:
+            logger.info(
+                f"Attempting LLM call using model: {model_name} (Effort: {effort}, Temp: {temp}, MaxTokens: {max_tokens})"
+            )
 
         try:
+            if skip_reason:
+                raise LocalModelSkippedError(skip_reason)
             # API base/key overrides from config (e.g. LM Studio's local server)
             kwargs = {}
             if api_base:
                 kwargs["api_base"] = api_base
             if api_key:
                 kwargs["api_key"] = api_key
-
-            # Detect if model is local (Ollama or LM Studio) for generous timeout
-            es_local = model_name.startswith("ollama/") or (
-                api_base
-                and any(
-                    h in (api_base or "").lower()
-                    for h in ["localhost:11434", "localhost:1234", "127.0.0.1:11434", "127.0.0.1:1234"]
-                )
-            )
+            if model_cfg.get("logprobs"):  # opt-in: only for providers known to return them
+                kwargs["logprobs"] = True
+                kwargs["top_logprobs"] = 1
 
             timeout_segundos = 30.0
             if es_local:
@@ -162,23 +308,23 @@ class LLMRouter:
             else:
                 logger.info(f"Timeout configured as {timeout_segundos}s for cloud model {model_name}.")
 
-            response = await self.llm.complete(
+            response = await self._complete_recorded(
                 model_name,
-                [{"role": "user", "content": prompt}],
+                es_local,
+                prompt,
                 timeout=timeout_segundos,
                 temperature=temp,
                 max_tokens=max_tokens,
                 **kwargs,
             )
-            response_text = response.choices[0].message.content
-            return response_text, model_name
+            return response.choices[0].message.content, model_name, response
 
         except Exception as e:
             logger.warning(f"Failed LLM call for model {model_name}: {e}")
             if fallback:
                 logger.info(f"Falling back from '{effort}' to '{fallback}'...")
                 try:
-                    return await self.call_llm(fallback, prompt, mock)
+                    return await self._call_entry(fallback, prompt, mock)
                 except Exception as fb_err:
                     logger.warning(f"Fallback '{fallback}' also failed: {fb_err}")
 
@@ -189,24 +335,54 @@ class LLMRouter:
                 if or_key:
                     try:
                         logger.info("Calling OpenRouter fallback: google/gemini-2.5-flash:free")
-                        response = await self.llm.complete(
+                        response = await self._complete_recorded(
                             "openrouter/google/gemini-2.5-flash:free",
-                            [{"role": "user", "content": prompt}],
+                            False,
+                            prompt,
                             timeout=20.0,
                             temperature=temp,
                             max_tokens=max_tokens,
                             api_base="https://openrouter.ai/api/v1",
                             api_key=or_key,
                         )
-                        response_text = response.choices[0].message.content
                         logger.info("Successfully recovered using OpenRouter fallback!")
-                        return response_text, "openrouter/google/gemini-2.5-flash:free"
+                        return response.choices[0].message.content, "openrouter/google/gemini-2.5-flash:free", response
                     except Exception as or_err:
                         logger.error(f"OpenRouter fallback also failed: {or_err}")
                 else:
                     logger.warning("OPENROUTER_API_KEY not found in environment. Cannot perform OpenRouter fallback.")
 
             raise e
+
+    async def _complete_recorded(self, model_name: str, local: bool, prompt: str | list[dict], **kwargs):
+        """Call the provider and feed the outcome (latency, success, tokens) into interoception.
+
+        ``prompt`` is a single user turn or a full message history; a history is trimmed (oldest
+        non-system turns first) to the homeostatic ``context_tokens`` budget.
+        """
+        messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else list(prompt)
+        if len(messages) > 1:
+            budget = self.homeostat.regulate().context_tokens
+            messages, dropped = fit_messages(messages, budget)
+            if dropped:
+                logger.info(f"Context budget {budget} tokens: dropped {dropped} oldest message(s) for {model_name}")
+        telemetry = self.homeostat.telemetry
+        started = time.monotonic()
+        try:
+            response = await self.llm.complete(model_name, messages, **kwargs)
+        except Exception:
+            telemetry.record(model=model_name, local=local, latency_s=time.monotonic() - started, success=False)
+            raise
+        tokens = getattr(getattr(response, "usage", None), "total_tokens", 0) or 0
+        telemetry.record(
+            model=model_name, local=local, latency_s=time.monotonic() - started, success=True, tokens=tokens
+        )
+        return response
+
+    def _thalamus(self) -> Thalamus | None:
+        """Context gate for the graph (section 5); ``thalamus.enabled: false`` turns it off."""
+        self.thalamus.config = ThalamusConfig.from_mapping((self.config or {}).get("thalamus"))
+        return self.thalamus if self.thalamus.active else None
 
     async def publish_log(self, writer, message: str):
         event = {"action": "publish", "topic": "canal.sistema.contexto_actual", "data": {"contexto": message}}
@@ -216,9 +392,12 @@ class LLMRouter:
         except Exception as e:
             logger.error(f"Failed to publish log: {e}")
 
-    async def perform_memory_search(self, request_id: str, query: str, emotion_filter: str = "neutral") -> list:
+    async def perform_memory_search(
+        self, request_id: str, query: str, emotion_filter: str = "neutral", top_n: int | None = None
+    ) -> list:
         """
         Publishes a search request to the LanceDB manager and awaits the response.
+        top_n defaults to 3; the graph widens it only when the thalamus packs the results into a budget.
         """
         if not hasattr(self, "active_writer") or not self.active_writer:
             logger.warning("No active broker connection for memory search.")
@@ -234,7 +413,7 @@ class LLMRouter:
                 "action": "buscar",
                 "request_id": request_id,
                 "query": query,
-                "top_n": 3,
+                "top_n": top_n or 3,
                 "emotion_filter": emotion_filter,
             },
         }
@@ -324,7 +503,7 @@ class LLMRouter:
             from cognitivo.orquestador_graph import ejecutar_orquestador_graph
 
             response_text = await ejecutar_orquestador_graph(
-                prompt, request_id, mock, memory_search=self.perform_memory_search
+                prompt, request_id, mock, memory_search=self.perform_memory_search, thalamus=self._thalamus()
             )
 
             response_event = {
