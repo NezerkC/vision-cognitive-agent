@@ -1,6 +1,4 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
 
 /* ========== RESET & BASE ========== */
 *, *::before, *::after { box-sizing: border-box; }
@@ -230,8 +228,8 @@ button { font-family: inherit; }
 
 /* ---------- STATUS BAR ---------- */
 .statusbar {
-  height: 22px; background: var(--accent-deep); display: flex; align-items: center; justify-content: space-between;
-  padding: 0 10px; font-size: 11px; color: white; flex-shrink: 0; -webkit-user-select: none; user-select: none;
+  height: 22px; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 10px; font-size: 11px; flex-shrink: 0; -webkit-user-select: none; user-select: none;
 }
 .statusbar .side { display: flex; align-items: center; gap: 14px; }
 .statusbar .item { display: flex; align-items: center; gap: 4px; }
