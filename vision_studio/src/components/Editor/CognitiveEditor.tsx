@@ -1,60 +1,120 @@
-import { useState } from 'react';
+import { useEffect } from 'react';
 import Editor from '@monaco-editor/react';
-import ChatOverlay from './ChatOverlay';
+import { Save } from 'lucide-react';
+import './monacoSetup';
+import ActivityOverlay from './ActivityOverlay';
+import { isDirty, useEditorStore, type OpenFile } from '../../stores/useEditorStore';
+import { useSettingsStore } from '../../stores/useSettingsStore';
+import { saveActiveFile, setMountedEditor } from '../../lib/editorActions';
+import { fileBadge, relativeParts } from '../../lib/filePresentation';
+
+function Tab({ file, isActive }: { file: OpenFile; isActive: boolean }) {
+  const activate = useEditorStore((state) => state.activate);
+  const close = useEditorStore((state) => state.close);
+  const badge = fileBadge(file.name);
+  const dirty = isDirty(file);
+
+  const handleClose = () => {
+    if (dirty && !window.confirm(`${file.name} tiene cambios sin guardar. ¿Cerrarlo de todos modos?`)) return;
+    close(file.path);
+  };
+
+  return (
+    <div className={`tab ${isActive ? 'active' : ''}`} title={file.path}>
+      <button className="flex items-center gap-2 h-full" onClick={() => activate(file.path)}>
+        <span className="file-badge" style={{ background: badge.color }}>{badge.label}</span>
+        <span className="tab-name">{file.name}</span>
+      </button>
+      <button className="tab-close" onClick={handleClose} aria-label={`Cerrar ${file.name}`}>
+        {dirty ? '●' : '✕'}
+      </button>
+    </div>
+  );
+}
 
 export default function CognitiveEditor() {
-  const [code, setCode] = useState<string>('# Bienvenido a Visión Studio\n\ndef main():\n    print("Iniciando análisis cognitivo...")\n\nif __name__ == "__main__":\n    main()\n');
+  const files = useEditorStore((state) => state.files);
+  const activePath = useEditorStore((state) => state.activePath);
+  const edit = useEditorStore((state) => state.edit);
+  const setCursor = useEditorStore((state) => state.setCursor);
+  const workspacePath = useSettingsStore((state) => state.currentWorkspacePath);
+  const active = files.find((file) => file.path === activePath);
 
-  function handleEditorChange(value: string | undefined) {
-    if (value !== undefined) {
-      setCode(value);
-    }
-  }
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        void saveActiveFile();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      setMountedEditor(null);
+    };
+  }, []);
 
   return (
     <div className="w-full h-full flex flex-col bg-[#1e1e1e] overflow-hidden relative">
-      <div className="tabs flex justify-between" id="tabsBar">
-        <div className="flex">
-          <div className="tab active">
-            <span className="file-badge badge-js">JS</span>
-            <span className="tab-name">main.py</span>
-            <span className="tab-close">✕</span>
+      {active && (
+        <>
+          <div className="tabs flex justify-between">
+            <div className="flex min-w-0 overflow-x-auto no-scrollbar">
+              {files.map((file) => (
+                <Tab key={file.path} file={file} isActive={file === active} />
+              ))}
+            </div>
+            <button
+              onClick={() => void saveActiveFile()}
+              disabled={!isDirty(active)}
+              className="px-4 text-[#8a8a8a] enabled:hover:text-[#cccccc] disabled:opacity-40 transition-colors"
+              title="Guardar (Ctrl+S)"
+              aria-label="Guardar"
+            >
+              <Save size={14} />
+            </button>
           </div>
-        </div>
-        <div className="flex items-center gap-3 pr-4 text-[#8a8a8a]">
-          <button className="hover:text-[#cccccc] transition-colors flex items-center justify-center" title="Ejecutar Archivo (Run)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-          </button>
-          <button className="hover:text-[#cccccc] transition-colors flex items-center justify-center" title="Dividir Editor a la Derecha">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line x1="12" y1="3" x2="12" y2="21"></line></svg>
-          </button>
-          <button className="hover:text-[#cccccc] transition-colors flex items-center justify-center" title="Más Acciones">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>
-          </button>
-        </div>
-      </div>
-      <div className="breadcrumb" id="breadcrumb">
-        workspace <span className="crumb-sep">›</span> main.py
-      </div>
+          <div className="breadcrumb truncate">
+            {relativeParts(active.path, workspacePath).map((part, index) => (
+              <span key={index}>
+                {index > 0 && <span className="crumb-sep">›</span>}
+                {part}
+              </span>
+            ))}
+          </div>
+        </>
+      )}
 
-      <div className="flex-grow relative">
-        <Editor
-          height="100%"
-          defaultLanguage="python"
-          theme="vs-dark"
-          value={code}
-          onChange={handleEditorChange}
-          options={{
-            minimap: { enabled: false },
-            fontSize: 14,
-            wordWrap: 'on',
-            lineNumbersMinChars: 3,
-            padding: { top: 16 },
-            scrollBeyondLastLine: false,
-            smoothScrolling: true,
-          }}
-        />
-        <ChatOverlay />
+      <div className="flex-grow relative min-h-0">
+        {active ? (
+          <Editor
+            height="100%"
+            theme="vs-dark"
+            path={active.path}
+            defaultValue={active.content}
+            value={active.content}
+            loading="Abriendo editor..."
+            onChange={(value) => edit(active.path, value ?? '')}
+            onMount={(instance) => {
+              setMountedEditor(instance);
+              instance.onDidChangeCursorPosition(({ position }) => setCursor(position.lineNumber, position.column));
+            }}
+            options={{
+              minimap: { enabled: false },
+              fontSize: 14,
+              wordWrap: 'on',
+              lineNumbersMinChars: 3,
+              padding: { top: 16 },
+              scrollBeyondLastLine: false,
+              smoothScrolling: true,
+            }}
+          />
+        ) : (
+          <div className="editor-placeholder h-full">
+            <div className="hint">Elige un archivo en el Explorador para abrirlo.</div>
+          </div>
+        )}
+        <ActivityOverlay />
       </div>
     </div>
   );

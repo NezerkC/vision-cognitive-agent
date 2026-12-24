@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { ShieldAlert, Terminal, FileCode, Check, X } from 'lucide-react';
 
 export interface ToolApprovalRequest {
@@ -19,7 +20,8 @@ export default function ToolApprovalModal({ request }: Props) {
   const isReadFile = toolName === 'read_file';
   const isPowerShell = toolName === 'execute_powershell';
 
-  return (
+  // Rendered on the body so it shows even when the chat section is hidden.
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4 animate-in fade-in duration-150">
       <div className="bg-[#1e1e20] border border-[#3c3c3e] rounded-2xl w-full max-w-xl shadow-2xl overflow-hidden text-xs flex flex-col">
         {/* Header */}
@@ -125,6 +127,7 @@ export default function ToolApprovalModal({ request }: Props) {
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

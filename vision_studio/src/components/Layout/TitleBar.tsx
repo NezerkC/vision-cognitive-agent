@@ -1,42 +1,40 @@
-import { useSettingsStore } from '../../stores/useSettingsStore';
+import { isTauri } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { isDirty, useEditorStore } from '../../stores/useEditorStore';
+
+/** The app draws its own title bar, so these are the window's only controls. */
+const CONTROLS = [
+  { label: 'Cerrar', className: 'tl-red', run: () => getCurrentWindow().close() },
+  { label: 'Minimizar', className: 'tl-yellow', run: () => getCurrentWindow().minimize() },
+  { label: 'Maximizar o restaurar', className: 'tl-green', run: () => getCurrentWindow().toggleMaximize() },
+];
 
 export default function TitleBar() {
-  const llmMode = useSettingsStore(state => state.llmMode);
-  const setLlmMode = useSettingsStore(state => state.setLlmMode);
+  const handleClick = (control: (typeof CONTROLS)[number]) => {
+    if (!isTauri()) return;
+    const hasUnsaved = useEditorStore.getState().files.some(isDirty);
+    if (control.label === 'Cerrar' && hasUnsaved && !window.confirm('Hay archivos sin guardar. ¿Cerrar de todos modos?')) return;
+    void control.run();
+  };
 
   return (
     <div className="titlebar" data-tauri-drag-region>
       <div className="traffic-lights">
-        <span 
-          className="tl-red" 
-          onClick={() => setLlmMode('free')}
-          title="Modo Free"
-          style={{ boxShadow: llmMode === 'free' ? '0 0 8px #ff5f56' : 'none', opacity: llmMode === 'free' ? 1 : 0.5 }}
-        ></span>
-        <span 
-          className="tl-yellow" 
-          onClick={() => setLlmMode('hybrid')}
-          title="Modo Híbrido"
-          style={{ boxShadow: llmMode === 'hybrid' ? '0 0 8px #ffbd2e' : 'none', opacity: llmMode === 'hybrid' ? 1 : 0.5 }}
-        ></span>
-        <span 
-          className="tl-green" 
-          onClick={() => setLlmMode('paid')}
-          title="Modo Paid"
-          style={{ boxShadow: llmMode === 'paid' ? '0 0 8px #27c93f' : 'none', opacity: llmMode === 'paid' ? 1 : 0.5 }}
-        ></span>
+        {CONTROLS.map((control) => (
+          <button
+            key={control.label}
+            className={control.className}
+            onClick={() => handleClick(control)}
+            title={control.label}
+            aria-label={control.label}
+          />
+        ))}
       </div>
       <div className="titlebar-title" data-tauri-drag-region>
-        <svg width="13" height="13" viewBox="0 0 24 24">
-          <defs>
-            <linearGradient id="gLogo" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stopColor="#7c6ff0"/>
-              <stop offset="100%" stopColor="#c084fc"/>
-            </linearGradient>
-          </defs>
-          <path fill="url(#gLogo)" d="M12 2l1.8 5.6L19 9.5l-5.2 1.9L12 17l-1.8-5.6L5 9.5l5.2-1.9L12 2z"/>
+        <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="#a78bfa" d="M12 2l1.8 5.6L19 9.5l-5.2 1.9L12 17l-1.8-5.6L5 9.5l5.2-1.9L12 2z"/>
         </svg>
-        vision-studio — cognitive-agent <span className="opacity-50 ml-2 text-[10px] uppercase">[{llmMode}]</span>
+        vision-studio — cognitive-agent
       </div>
       <div className="titlebar-spacer"></div>
     </div>

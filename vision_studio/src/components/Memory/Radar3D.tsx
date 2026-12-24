@@ -11,29 +11,10 @@ function RealtimeMemoryNodes({ nodes }: MemoryNodesProps) {
   const meshRef = useRef<THREE.InstancedMesh>(null);
   const dummy = useMemo(() => new THREE.Object3D(), []);
 
-  const parsedNodes = useMemo(() => {
-    if (nodes && nodes.length > 0) {
-      return nodes.map((n) => ({
-        x: n.x || (Math.random() - 0.5) * 10,
-        y: n.y || (Math.random() - 0.5) * 10,
-        z: n.z || (Math.random() - 0.5) * 10,
-        w: n.w || 100,
-        scale: Math.max(0.1, Math.min(0.6, (n.w || 100) / 150.0)),
-      }));
-    }
-    // Fallback simulated nodes
-    const temp = [];
-    for (let i = 0; i < 100; i++) {
-      temp.push({
-        x: (Math.random() - 0.5) * 10,
-        y: (Math.random() - 0.5) * 10,
-        z: (Math.random() - 0.5) * 10,
-        w: 80,
-        scale: Math.random() * 0.4 + 0.1,
-      });
-    }
-    return temp;
-  }, [nodes]);
+  const parsedNodes = useMemo(
+    () => nodes.map((n) => ({ ...n, scale: Math.max(0.1, Math.min(0.6, n.w / 150.0)) })),
+    [nodes],
+  );
 
   useFrame((state) => {
     if (!meshRef.current) return;
@@ -72,12 +53,19 @@ function AutoRotateCamera() {
 export default function Radar3D() {
   const memoryNodes = useWebSocketTelemetry((state) => state.memoryNodes);
 
+  const isConnected = useWebSocketTelemetry((state) => state.isConnected);
+
   return (
     <div className="w-full h-full flex flex-col bg-black overflow-hidden relative">
-      <div className="absolute top-2 left-3 z-10 text-emerald-500 text-xs uppercase tracking-widest font-semibold opacity-70 pointer-events-none flex items-center gap-2">
+      <div className="absolute top-2 left-3 right-3 z-10 text-emerald-500 text-xs uppercase tracking-widest font-semibold opacity-70 pointer-events-none flex items-center justify-between gap-2">
         <span>Radar Latente 4D (LanceDB)</span>
-        <span className="text-[10px] text-gray-400">[{memoryNodes.length || 100} Nodos]</span>
+        <span className="text-[10px] text-gray-400 whitespace-nowrap">[{memoryNodes.length} {memoryNodes.length === 1 ? 'nodo' : 'nodos'}]</span>
       </div>
+      {memoryNodes.length === 0 && (
+        <div className="absolute inset-0 z-10 flex items-center justify-center p-6 text-center text-xs text-[#a0a0a0] pointer-events-none">
+          {isConnected ? 'Todavía no hay recuerdos guardados.' : 'Sin conexión con el backend.'}
+        </div>
+      )}
 
       <div className="flex-grow">
         <Canvas camera={{ position: [0, 0, 15], fov: 60 }}>
@@ -88,7 +76,7 @@ export default function Radar3D() {
 
           <gridHelper args={[20, 20, '#111', '#222']} rotation={[Math.PI / 4, 0, 0]} />
 
-          <RealtimeMemoryNodes nodes={memoryNodes} />
+          {memoryNodes.length > 0 && <RealtimeMemoryNodes nodes={memoryNodes} />}
 
           <AutoRotateCamera />
         </Canvas>

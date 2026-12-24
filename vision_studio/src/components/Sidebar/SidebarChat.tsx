@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { Send, Bot, User, MessageSquare, ClipboardList, Hammer, Search, Zap, Clock, Terminal, FileCode } from 'lucide-react';
-import EmotionState from './EmotionState';
 import { useSettingsStore } from '../../stores/useSettingsStore';
 import { invoke } from '@tauri-apps/api/core';
 import ToolApprovalModal, { ToolApprovalRequest } from '../UI/ToolApprovalModal';
 import { decideToolAccess } from '../../lib/toolPolicy';
+import { useActivityStore } from '../../stores/useActivityStore';
+import { useEditorStore } from '../../stores/useEditorStore';
 
 const executeWebSearch = async (query: string) => {
   try {
@@ -107,6 +108,13 @@ export default function SidebarChat() {
   const [actionStatus, setActionStatus] = useState<string | null>(null);
   const [approvalRequest, setApprovalRequest] = useState<ToolApprovalRequest | null>(null);
 
+  const activity = useActivityStore.getState();
+
+  const reportAction = (text: string) => {
+    setActionStatus(text);
+    activity.add(text);
+  };
+
   const requestToolApproval = (toolName: string, args: any): Promise<boolean> => {
     return new Promise((resolve) => {
       setApprovalRequest({
@@ -132,6 +140,7 @@ export default function SidebarChat() {
     setMessages(newMessages);
     setInput('');
     setIsTyping(true);
+    activity.setThinking(true);
     setActionStatus(null);
 
     let currentContext = [...newMessages];
@@ -247,6 +256,7 @@ REGLAS Y HERRAMIENTAS DISPONIBLES:
         }
 
         const durationSec = (Date.now() - startTime) / 1000;
+        activity.add(`${activeModel || settings.provider} respondió en ${durationSec.toFixed(1)} s`);
         const choice = responseData.choices[0].message;
 
         let content = choice.content || "";
@@ -291,7 +301,7 @@ REGLAS Y HERRAMIENTAS DISPONIBLES:
           const decision = decideToolAccess(toolName, settings.permissionLevel || 'ask');
           let isApproved = decision === 'run' || decision === 'native_confirm';
           if (decision === 'ask') {
-            setActionStatus(`Solicitando permiso para ejecutar ${toolName}...`);
+            reportAction(`Solicitando permiso para ejecutar ${toolName}...`);
             isApproved = await requestToolApproval(toolName, args);
           }
 
@@ -300,10 +310,10 @@ REGLAS Y HERRAMIENTAS DISPONIBLES:
           } else if (!isApproved) {
             toolResult = `Operación cancelada: El usuario rechazó la ejecución de ${toolName}.`;
           } else if (toolName === 'web_search') {
-            setActionStatus(`Buscando en DuckDuckGo: "${args.query}"...`);
+            reportAction(`Buscando en DuckDuckGo: "${args.query}"...`);
             toolResult = await executeWebSearch(args.query);
           } else if (toolName === 'read_file') {
-            setActionStatus(`Leyendo archivo: ${args.path}...`);
+            reportAction(`Leyendo archivo: ${args.path}...`);
             try {
               await ensureWorkspace();
               toolResult = await invoke<string>('read_file_content', { path: args.path });
@@ -311,7 +321,7 @@ REGLAS Y HERRAMIENTAS DISPONIBLES:
               toolResult = `Error al leer archivo: ${err}`;
             }
           } else if (toolName === 'write_file') {
-            setActionStatus(`Escribiendo archivo: ${args.path}...`);
+            reportAction(`Escribiendo archivo: ${args.path}...`);
             try {
               await ensureWorkspace();
               toolResult = await invoke<string>('write_file_content', { path: args.path, content: args.content });
@@ -319,7 +329,7 @@ REGLAS Y HERRAMIENTAS DISPONIBLES:
               toolResult = `Error al escribir archivo: ${err}`;
             }
           } else if (toolName === 'execute_powershell') {
-            setActionStatus(`Esperando confirmación para PowerShell: ${args.command}...`);
+            reportAction(`Esperando confirmación para PowerShell: ${args.command}...`);
             try {
               await ensureWorkspace();
               // Rust defaults to the workspace root when cwd is null.
@@ -333,6 +343,10 @@ REGLAS Y HERRAMIENTAS DISPONIBLES:
             }
           }
 
+          if (isApproved && (toolName === 'write_file' || toolName === 'execute_powershell')) {
+            void useEditorStore.getState().reloadUnedited();
+          }
+
           const toolMessage = { role: 'tool', tool_call_id: toolCall.id, name: toolName, text: toolResult };
           setMessages(prev => [...prev, toolMessage]);
           apiMessages.push({ role: 'tool', tool_call_id: toolCall.id, name: toolName, content: toolResult });
@@ -344,16 +358,17 @@ REGLAS Y HERRAMIENTAS DISPONIBLES:
         }
       }
     } catch (err: any) {
+      activity.add(`Error: ${err.message}`);
       setMessages(prev => [...prev, { role: 'assistant', text: `Error: ${err.message}` }]);
     } finally {
       setIsTyping(false);
+      activity.setThinking(false);
       setActionStatus(null);
     }
   };
 
   return (
     <div className="flex flex-col h-full w-full max-w-full overflow-hidden relative bg-[#181819] text-xs">
-      <EmotionState />
       <ToolApprovalModal request={approvalRequest} />
       
       {/* Mode Selector */}
