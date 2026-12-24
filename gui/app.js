@@ -145,6 +145,8 @@ function connectWebSocket() {
     socket.onopen = () => {
         addTerminalLog("Conexión WebSocket establecida con éxito.", "resp-success");
         flashMemoryCubes(0x39ff14);
+        // The backend forgets consent on every start, so ask again after each connection.
+        refreshSenseConsent();
     };
 
     socket.onmessage = (event) => {
@@ -336,6 +338,9 @@ function handleBrokerEvent(event) {
 
         // Update oido panel
         updateOidoPanel(text);
+
+    } else if (topic === "canal.seguridad.permiso_sentidos") {
+        applySenseConsent(data.permisos);
 
     } else if (topic === "canal.sensorial.vision") {
         const captureTime = data.timestamp || Date.now();
@@ -1452,6 +1457,56 @@ function setupSPARouter() {
 // ===========================================================================
 // 11. Hardware Toggles — Mic, Vision, Intriga, Perfil
 // ===========================================================================
+// Senses that capture nothing until the user accepts (see core/consentimiento.py).
+const CONSENT_TOGGLES = {
+    oido_parietal: { toggle: "toggle-mic", question: "¿Permitir que Visión OS escuche por el micrófono en esta sesión?" },
+    vision_parietal: { toggle: "toggle-vision", question: "¿Permitir que Visión OS capture la pantalla (y la cámara, si está activada) en esta sesión?" }
+};
+const acceptedSenses = new Set();
+
+function applySenseConsent(permisos) {
+    if (!permisos) return;
+    for (const [sense, { toggle }] of Object.entries(CONSENT_TOGGLES)) {
+        const accepted = Boolean(permisos[sense] && permisos[sense].estado === "accepted");
+        // Keep the user's pause when nothing changed.
+        if (accepted && acceptedSenses.has(sense)) continue;
+        if (accepted) acceptedSenses.add(sense);
+        else acceptedSenses.delete(sense);
+        const track = document.getElementById(toggle);
+        const status = document.getElementById(`${toggle}-status`);
+        if (track) track.classList.toggle("active", accepted);
+        if (status) status.textContent = accepted ? "ACTIVO" : "SIN PERMISO";
+    }
+}
+
+async function refreshSenseConsent() {
+    try {
+        const res = await fetch(`http://${HOST}:${API_PORT}/api/sentidos/permisos`);
+        if (res.ok) applySenseConsent((await res.json()).permisos);
+    } catch (e) {
+        console.error("Could not read sense permissions: ", e);
+    }
+}
+
+/** Asks for consent and stores it. Returns true only when the backend accepted it. */
+async function requestSenseConsent(sense) {
+    if (!window.confirm(CONSENT_TOGGLES[sense].question)) return false;
+    try {
+        const res = await fetch(`http://${HOST}:${API_PORT}/api/sentidos/permisos`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sentido: sense, decision: "accept" })
+        });
+        const body = await res.json();
+        if (!res.ok) throw new Error(body.message || `HTTP ${res.status}`);
+        applySenseConsent(body.permisos);
+        return true;
+    } catch (e) {
+        addTerminalLog(`No se pudo guardar el permiso: ${e.message}`, "resp-error");
+        return false;
+    }
+}
+
 function setupHardwareToggles() {
     // Mic toggle (pause/resume oido)
     const micToggle = document.getElementById("toggle-mic");
@@ -1467,8 +1522,10 @@ function setupHardwareToggles() {
             })
             .catch(() => {});
 
-        micToggle.addEventListener("click", () => {
-            const nowActive = micToggle.classList.toggle("active");
+        micToggle.addEventListener("click", async () => {
+            const granted = !acceptedSenses.has("oido_parietal");
+            if (granted && !(await requestSenseConsent("oido_parietal"))) return;
+            const nowActive = granted || micToggle.classList.toggle("active");
             // Green (active class) = mic ON = ACTIVO
             const action = nowActive ? "reanudar" : "pausar";
             if (micStatus) micStatus.textContent = nowActive ? "ACTIVO" : "PAUSADO";
@@ -1486,8 +1543,10 @@ function setupHardwareToggles() {
     const visionToggle = document.getElementById("toggle-vision");
     const visionStatus = document.getElementById("toggle-vision-status");
     if (visionToggle) {
-        visionToggle.addEventListener("click", () => {
-            const nowActive = visionToggle.classList.toggle("active");
+        visionToggle.addEventListener("click", async () => {
+            const granted = !acceptedSenses.has("vision_parietal");
+            if (granted && !(await requestSenseConsent("vision_parietal"))) return;
+            const nowActive = granted || visionToggle.classList.toggle("active");
             const action = nowActive ? "reanudar" : "pausar";
             if (visionStatus) visionStatus.textContent = nowActive ? "ACTIVO" : "PAUSADO";
 

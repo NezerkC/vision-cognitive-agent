@@ -3,6 +3,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 import sentidos.sistema_periferico as sp
+from core import consentimiento
 
 
 @pytest.fixture
@@ -25,11 +26,6 @@ def isolated_gateway(tmp_path, monkeypatch):
     arr_path.write_text(yaml.safe_dump(initial_cfg), encoding="utf-8")
 
     monkeypatch.setenv("VISION_DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(
-        sp,
-        "_sensory_consent_state",
-        {sense: "pending" for sense in sp.PERIPHERAL_SENSES_META},
-    )
 
     published_events = []
 
@@ -152,3 +148,30 @@ def test_post_sentidos_permisos_validation_errors(isolated_gateway):
 
     r2 = client.post("/api/sentidos/permisos", json={"sentido": "vision_parietal", "decision": "maybe"})
     assert r2.status_code == 400
+
+
+def test_decisions_reach_the_senses(isolated_gateway):
+    """The senses read the stored decision, not the gateway's memory."""
+    client, _, _ = isolated_gateway
+    assert consentimiento.has_consent("oido_parietal") is False
+
+    client.post("/api/sentidos/permisos", json={"sentido": "oido_parietal", "decision": "accept"})
+    assert consentimiento.has_consent("oido_parietal") is True
+    assert consentimiento.has_consent("vision_parietal") is False
+
+    client.post("/api/sentidos/solicitar_permiso", json={"sentido": "oido_parietal"})
+    assert consentimiento.has_consent("oido_parietal") is False
+
+
+def test_a_denial_applies_even_when_the_config_cannot_be_saved(isolated_gateway, monkeypatch):
+    client, _, _ = isolated_gateway
+    client.post("/api/sentidos/permisos", json={"sentido": "todos", "decision": "accept"})
+
+    def broken_dump(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(sp.yaml, "safe_dump", broken_dump)
+    resp = client.post("/api/sentidos/permisos", json={"sentido": "todos", "decision": "deny"})
+
+    assert resp.status_code == 500
+    assert consentimiento.has_consent("vision_parietal") is False
