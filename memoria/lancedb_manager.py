@@ -7,10 +7,10 @@ import sys
 
 import lancedb
 import pyarrow as pa
-import torch
 import yaml
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from transformers import AutoModel, AutoTokenizer
+
+from core import paths
 
 # Configure logging
 logging.basicConfig(
@@ -20,7 +20,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger("LanceDBManager")
 
-CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "memory_tiering.yaml")
+DEFAULT_HOT_PATH = "memoria_activa"
+DEFAULT_COLD_PATH = "memoria_historica"
+
+
+def _resolve_storage_path(path: str) -> str:
+    """Relative storage paths from memory_tiering.yaml live under the writable data root."""
+    if os.path.isabs(path):
+        return os.path.normpath(path)
+    return str(paths.data_path(path))
 
 
 def sql_string_literal(value: str) -> str:
@@ -43,7 +51,17 @@ class BGEM3Embedder:
         self.force_mock = force_mock
         self.model = None
         self.tokenizer = None
+        self._torch = None
         if not force_mock:
+            try:
+                # Heavy optional dependencies are imported lazily so the module imports without them.
+                import torch
+                from transformers import AutoModel, AutoTokenizer
+            except ImportError as e:
+                logger.warning(f"torch/transformers unavailable ({e}). Falling back to deterministic mock embedding.")
+                self.force_mock = True
+                return
+            self._torch = torch
             try:
                 logger.info(f"Loading local BGE-M3 embedding model: {model_name}...")
                 # We disable model download warnings and load tokenizer and model
@@ -78,6 +96,7 @@ class BGEM3Embedder:
 
         try:
             inputs = self.tokenizer(text, padding=True, truncation=True, max_length=8192, return_tensors="pt")
+            torch = self._torch
             inputs = {k: v.to(self.device) for k, v in inputs.items()}
             with torch.no_grad():
                 outputs = self.model(**inputs)
@@ -98,8 +117,8 @@ class LanceDBManager:
     def __init__(self, host: str = "127.0.0.1", port: int = 5000):
         self.host = host
         self.port = port
-        self.db_path = "memoria_activa"
-        self.cold_db_path = "memoria_historica"
+        self.db_path = _resolve_storage_path(DEFAULT_HOT_PATH)
+        self.cold_db_path = _resolve_storage_path(DEFAULT_COLD_PATH)
         self.load_config()
         self.db = None
         self.cold_db = None
@@ -110,16 +129,16 @@ class LanceDBManager:
 
     def load_config(self):
         try:
-            with open(CONFIG_PATH, encoding="utf-8") as f:
+            with open(paths.config_path("memory_tiering.yaml"), encoding="utf-8") as f:
                 config = yaml.safe_load(f)
             storage_cfg = config.get("storage", {})
-            self.db_path = storage_cfg.get("ssd_hot", {}).get("path", "memoria_activa")
-            self.cold_db_path = storage_cfg.get("hdd_cold", {}).get("path", "memoria_historica")
+            self.db_path = _resolve_storage_path(storage_cfg.get("ssd_hot", {}).get("path", DEFAULT_HOT_PATH))
+            self.cold_db_path = _resolve_storage_path(storage_cfg.get("hdd_cold", {}).get("path", DEFAULT_COLD_PATH))
             logger.info(f"Loaded storage paths: Hot='{self.db_path}', Cold='{self.cold_db_path}'")
         except Exception as e:
             logger.warning(f"Could not load memory_tiering.yaml: {e}. Defaulting paths.")
-            self.db_path = "memoria_activa"
-            self.cold_db_path = "memoria_historica"
+            self.db_path = _resolve_storage_path(DEFAULT_HOT_PATH)
+            self.cold_db_path = _resolve_storage_path(DEFAULT_COLD_PATH)
 
     def init_db(self, mock_embedder=False):
         try:

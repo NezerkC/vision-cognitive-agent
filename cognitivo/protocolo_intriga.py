@@ -7,6 +7,8 @@ import time
 
 import aiohttp
 
+from core import paths
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -170,8 +172,7 @@ class ProtocoloIntriga:
                 clean_code = clean_code[:-3]
             clean_code = clean_code.strip()
 
-            project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            skills_dir = os.path.join(project_root, "cognitivo", "skills")
+            skills_dir = str(paths.generated_skills_dir())
             os.makedirs(skills_dir, exist_ok=True)
             tool_path = os.path.join(skills_dir, f"{cli_name}_tool.py")
 

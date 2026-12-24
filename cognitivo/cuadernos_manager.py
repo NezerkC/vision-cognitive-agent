@@ -14,19 +14,17 @@ from langchain_community.document_loaders import CSVLoader, PyPDFLoader, TextLoa
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from cognitivo import llm_client
+from core import paths
 from memoria.lancedb_manager import BGEM3Embedder, sql_string_literal
 
 logger = logging.getLogger("CuadernosManager")
 logger.setLevel(logging.INFO)
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CUADERNOS_DIR = os.path.join(PROJECT_ROOT, "memoria_activa", "cuadernos")
+CUADERNOS_DIR = str(paths.data_path("memoria_activa", "cuadernos"))
 METADATA_FILE = os.path.join(CUADERNOS_DIR, "notebooks.json")
 SOURCES_DIR = os.path.join(CUADERNOS_DIR, "sources")
 LANCE_DB_PATH = os.path.join(CUADERNOS_DIR, "lancedb_cuadernos")
-
-os.makedirs(CUADERNOS_DIR, exist_ok=True)
-os.makedirs(SOURCES_DIR, exist_ok=True)
 
 
 def clean_web_text(text: str) -> str:
@@ -42,6 +40,9 @@ def clean_web_text(text: str) -> str:
 
 class CuadernosManager:
     def __init__(self):
+        # Created on first use, never at import time (the install dir may be read-only).
+        os.makedirs(CUADERNOS_DIR, exist_ok=True)
+        os.makedirs(SOURCES_DIR, exist_ok=True)
         self.embedder = BGEM3Embedder(force_mock=False)
         self.db = lancedb.connect(LANCE_DB_PATH)
         self._ensure_lancedb_table()
@@ -359,19 +360,13 @@ class CuadernosManager:
             "Formatea tu respuesta utilizando Markdown impecable con encabezados y viñetas."
         )
 
-        import litellm
-
         messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
 
         api_key = provider_api_key or os.environ.get("OPENROUTER_API_KEY")
-        model = "openrouter/google/gemini-1.5-pro" if api_key else "gpt-3.5-turbo"
+        model = "openrouter/google/gemini-1.5-pro" if api_key else "openai/gpt-3.5-turbo"
 
         try:
-            kwargs = {"model": model, "messages": messages, "temperature": 0.3}
-            if api_key:
-                kwargs["api_key"] = api_key
-
-            response = await asyncio.to_thread(litellm.completion, **kwargs)
+            response = await llm_client.get_llm_client().complete(model, messages, api_key=api_key, temperature=0.3)
             generated_text = response.choices[0].message.content
         except Exception as e:
             logger.warning(f"Error llamando a LLM para síntesis: {e}. Generando síntesis sintética local.")
@@ -508,22 +503,19 @@ class CuadernosManager:
                 messages.append({"role": h.get("role", "user"), "content": h.get("text", h.get("content", ""))})
         messages.append({"role": "user", "content": clean_query})
 
-        import litellm
-
         api_key = provider_api_key or os.environ.get("OPENROUTER_API_KEY")
-        model = "openrouter/google/gemini-1.5-pro" if api_key else "gpt-3.5-turbo"
+        model = "openrouter/google/gemini-1.5-pro" if api_key else "openai/gpt-3.5-turbo"
 
         try:
-            kwargs = {"model": model, "messages": messages, "stream": True, "temperature": 0.2}
-            if api_key:
-                kwargs["api_key"] = api_key
-
-            response = await asyncio.to_thread(litellm.completion, **kwargs)
-            for chunk in response:
+            response = await llm_client.get_llm_client().complete(
+                model, messages, api_key=api_key, stream=True, temperature=0.2
+            )
+            async for chunk in response:
+                if not chunk.choices:
+                    continue
                 delta = chunk.choices[0].delta.content or ""
                 if delta:
                     yield delta
-                    await asyncio.sleep(0.01)
         except Exception as e:
             logger.error(f"Error en streaming de chat cuaderno: {e}")
             yield f"Basado en las fuentes recuperadas:\n\n{chunks[0]['text']}\n\n[Fuente: {chunks[0]['source_name']}]"

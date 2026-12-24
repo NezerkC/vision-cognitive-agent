@@ -6,6 +6,8 @@ import signal
 import sys
 import time
 
+from core import paths
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -259,11 +261,7 @@ class EjecutorIzquierdo:
 
                                 import yaml
 
-                                arr_path = os.path.join(
-                                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                    "config",
-                                    "arranque.yaml",
-                                )
+                                arr_path = str(paths.config_path("arranque.yaml"))
                                 if os.path.exists(arr_path):
                                     with open(arr_path, encoding="utf-8") as f:
                                         arr_cfg = yaml.safe_load(f)

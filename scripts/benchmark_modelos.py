@@ -5,9 +5,13 @@ import sys
 import time
 
 import httpx
-import litellm
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from cognitivo.llm_client import get_llm_client  # noqa: E402
+
 BENCHMARK_PATH = os.path.join(PROJECT_ROOT, "config", "model_benchmarks.json")
 
 # Standard test prompt
@@ -20,10 +24,10 @@ async def benchmark_model(model_id: str) -> dict:
 
     # We will measure total time taken to load, process and respond
     try:
-        # We call LiteLLM directly
-        response = await litellm.acompletion(
-            model=f"ollama/{model_id}",
-            messages=[{"role": "user", "content": TEST_PROMPT}],
+        # Call the model through the shared chat-completion port
+        response = await get_llm_client().complete(
+            f"ollama/{model_id}",
+            [{"role": "user", "content": TEST_PROMPT}],
             api_base="http://localhost:11434",
             timeout=180.0,  # 3 minutes maximum for loading
         )

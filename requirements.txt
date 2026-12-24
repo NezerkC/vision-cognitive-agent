@@ -54,7 +54,6 @@ langgraph-checkpoint==4.1.1
 langgraph-prebuilt==1.1.0
 langgraph-sdk==0.4.2
 langsmith==0.10.2
-litellm==1.91.3
 llvmlite==0.48.0
 lxml==6.1.1
 markdown-it-py==4.2.0

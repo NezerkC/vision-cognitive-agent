@@ -5,8 +5,33 @@ from types import SimpleNamespace
 import pytest
 
 import cognitivo.cuadernos_manager as cm
+from cognitivo import llm_client
 from cognitivo.cuadernos_manager import CuadernosManager
+from cognitivo.llm_client import LLMCallError
 from memoria.lancedb_manager import BGEM3Embedder
+
+
+class FakeLLM:
+    """ChatCompletionPort double: delegates each call to `handler`, or fails like an unreachable provider."""
+
+    def __init__(self, handler=None):
+        self.handler = handler
+
+    async def complete(self, model, messages, **params):
+        if self.handler is None:
+            raise LLMCallError("offline test: no provider reachable")
+        return self.handler(model=model, messages=messages, **params)
+
+    def complete_sync(self, model, messages, **params):
+        raise NotImplementedError
+
+
+@pytest.fixture(autouse=True)
+def offline_llm(monkeypatch):
+    """Unit tests never reach a real provider; tests that need answers install a handler."""
+    fake = FakeLLM()
+    monkeypatch.setattr(llm_client, "default_client", fake)
+    return fake
 
 
 @pytest.fixture
@@ -43,8 +68,8 @@ def fake_web_search(monkeypatch):
 
 
 @pytest.fixture
-def fake_llm(monkeypatch):
-    """Offline litellm.completion that records the messages of every call."""
+def fake_llm(monkeypatch, offline_llm):
+    """Offline LLM port that records the messages of every call."""
     calls = []
 
     def fake_completion(**kwargs):
@@ -52,7 +77,7 @@ def fake_llm(monkeypatch):
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Síntesis generada"))])
 
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setattr("litellm.completion", fake_completion)
+    offline_llm.handler = fake_completion
     return calls
 
 
@@ -126,7 +151,7 @@ async def test_auto_research_synthesizes_after_source_is_indexed(cuadernos_mgr, 
 
 
 @pytest.mark.asyncio
-async def test_generar_sintesis_keeps_metadata_written_during_llm_call(cuadernos_mgr, monkeypatch):
+async def test_generar_sintesis_keeps_metadata_written_during_llm_call(cuadernos_mgr, monkeypatch, offline_llm):
     nb = cuadernos_mgr.create_cuaderno("Cuaderno Concurrente", "Prueba")
 
     def completion_while_indexing_finishes(**kwargs):
@@ -137,7 +162,7 @@ async def test_generar_sintesis_keeps_metadata_written_during_llm_call(cuadernos
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Resumen"))])
 
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setattr("litellm.completion", completion_while_indexing_finishes)
+    offline_llm.handler = completion_while_indexing_finishes
 
     await cuadernos_mgr.generar_sintesis(nb["id"], "resumen")
 
@@ -255,3 +280,27 @@ async def test_add_fuente_keeps_uploaded_file_inside_notebook_dir(cuadernos_mgr,
     assert fuente["filename"] == "escape.txt"
     assert not (tmp_path / "escape.txt").exists()
     assert (tmp_path / "sources" / nb["id"] / "escape.txt").read_bytes() == b"payload"
+
+
+@pytest.mark.asyncio
+async def test_chat_cuaderno_stream_yields_streamed_deltas(cuadernos_mgr, offline_llm):
+    nb = cuadernos_mgr.create_cuaderno("Streaming", "Deltas")
+    await cuadernos_mgr.add_fuente(
+        nb["id"], "doc.txt", b"Vision OS guarda su memoria en LanceDB.", index_in_background=False
+    )
+    captured = {}
+
+    async def stream():
+        for piece in ["Hola", " mundo"]:
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=piece))])
+
+    def handler(**kwargs):
+        captured.update(kwargs)
+        return stream()
+
+    offline_llm.handler = handler
+
+    chunks = [chunk async for chunk in cuadernos_mgr.chat_cuaderno_stream(nb["id"], "memoria LanceDB")]
+
+    assert "".join(chunks) == "Hola mundo"
+    assert captured["stream"] is True

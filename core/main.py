@@ -5,10 +5,17 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping, MutableMapping, Sequence
 
 import yaml
 from dotenv import dotenv_values
+
+# Make project packages importable when this file is run as a script (python core/main.py).
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from core import __version__, paths  # noqa: E402
 
 # Relayed service output (progress bars, emojis) may not fit the console codec (cp1252 on Windows).
 if hasattr(sys.stdout, "reconfigure"):
@@ -21,9 +28,6 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 logger = logging.getLogger("Watchdog")
-
-
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def load_project_env(
@@ -40,6 +44,18 @@ def load_project_env(
                 environ.setdefault(key, value)
 
 
+def prepare_in_process_runtime() -> None:
+    """Prepare this process for the in-process orchestrator.
+
+    - Seed default config into the writable data dir (no-op in a source checkout).
+    - Anchor any remaining relative path at the writable data dir (the project root in dev).
+    - Load the user's .env from the data dir without overriding variables already set.
+    """
+    paths.ensure_seeded()
+    os.chdir(paths.data_dir())
+    load_project_env(PROJECT_ROOT, dotenv_path=paths.env_file())
+
+
 def build_child_env(
     project_root: str,
     base_env: Mapping[str, str] | None = None,
@@ -52,7 +68,7 @@ def build_child_env(
     - UTF-8 stdio: services write to pipes, which default to the locale codec (cp1252 on Windows).
     """
     env = dict(os.environ if base_env is None else base_env)
-    load_project_env(project_root, env, dotenv_path)
+    load_project_env(project_root, env, dotenv_path or paths.env_file())
     env["PYTHONPATH"] = os.pathsep.join(p for p in (project_root, env.get("PYTHONPATH")) if p)
     env["PYTHONIOENCODING"] = "utf-8"
     return env
@@ -88,7 +104,8 @@ class BrainstemWatchdog:
         self.python_executable = venv_python
 
         # Load startup configuration from config/arranque.yaml if it exists
-        arranque_path = os.path.join(project_root, "config", "arranque.yaml")
+        arranque_path = str(paths.config_path("arranque.yaml"))
+        self.health_path = str(paths.config_path(".health_status.json"))
         modos_mock = {}
         if os.path.exists(arranque_path):
             try:
@@ -215,7 +232,7 @@ class BrainstemWatchdog:
 
     async def write_health_status(self):
         """Write service health status to config/.health_status.json every 3 seconds."""
-        health_path = os.path.join(self.project_root, "config", ".health_status.json")
+        health_path = self.health_path
         while self.should_run:
             status = {}
             for name, proc in list(self.processes.items()):
@@ -276,9 +293,29 @@ class BrainstemWatchdog:
                 logger.error(f"Failed to terminate [{name.upper()}]: {e}")
 
 
-async def main():
-    use_mock = "--mock" in sys.argv
-    use_multi_process = "--multi-process" in sys.argv
+def version_string() -> str:
+    """Version banner printed by ``--version`` (used by Tauri and CI to smoke-test the binary)."""
+    return f"vision-backend {__version__}"
+
+
+def wants_multi_process(argv: Sequence[str], frozen: bool) -> bool:
+    """True when the multi-process watchdog was requested and can run.
+
+    The watchdog spawns ``python <service>.py`` per service, which a frozen bundle cannot do,
+    so the frozen build always runs the in-process orchestrator.
+    """
+    if "--multi-process" not in argv:
+        return False
+    if frozen:
+        logger.warning("--multi-process is not available in the frozen build; running in-process instead.")
+        return False
+    return True
+
+
+async def main(argv: Sequence[str] | None = None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    use_mock = "--mock" in argv
+    use_multi_process = wants_multi_process(argv, frozen=paths.is_frozen())
 
     if use_multi_process:
         logger.info("Modo multi-proceso seleccionado (--multi-process).")
@@ -303,12 +340,8 @@ async def main():
             watchdog.stop()
     else:
         # Default: Unified In-Process Hexagonal Orchestrator. Everything runs in this process, so give it what
-        # the watchdog gives its children: project packages importable, relative data paths anchored at the
-        # project root, and .env loaded.
-        if PROJECT_ROOT not in sys.path:
-            sys.path.insert(0, PROJECT_ROOT)
-        os.chdir(PROJECT_ROOT)
-        load_project_env(PROJECT_ROOT)
+        # the watchdog gives its children: seeded config, relative paths anchored at the data dir, and .env loaded.
+        prepare_in_process_runtime()
 
         from core.orchestrator import BrainstemOrchestrator
 
@@ -322,8 +355,18 @@ async def main():
             await orchestrator.stop()
 
 
-if __name__ == "__main__":
+def cli(argv: Sequence[str] | None = None) -> int:
+    """Process entry point shared by ``python core/main.py`` and the frozen ``vision-backend`` binary."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if "--version" in argv:
+        print(version_string())
+        return 0
     try:
-        asyncio.run(main())
+        asyncio.run(main(argv))
     except KeyboardInterrupt:
         logger.info("Watchdog main thread terminated.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

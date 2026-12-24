@@ -8,6 +8,8 @@ import time
 import aiohttp
 from PIL import Image
 
+from core import paths
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -31,7 +33,7 @@ class ImaginacionOccipital:
         self.force_mock = force_mock
 
         # Ensure a directory for output images exists
-        self.output_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "artifacts")
+        self.output_dir = str(paths.data_path("artifacts"))
         os.makedirs(self.output_dir, exist_ok=True)
 
     async def generate_mock_image(self, prompt: str) -> str:

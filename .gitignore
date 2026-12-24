@@ -19,3 +19,7 @@ logs/
 config/.health_status.json
 memoria_activa/
 archivo_profundo/
+
+# PyInstaller output (packaging/build_backend.ps1)
+/build/
+/dist/

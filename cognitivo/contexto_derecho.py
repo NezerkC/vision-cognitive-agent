@@ -1,12 +1,13 @@
 import asyncio
 import json
 import logging
-import os
 import shutil
 import sys
 import time
 
 import psutil
+
+from core import paths
 
 # Configure logging
 logging.basicConfig(
@@ -146,10 +147,6 @@ class ContextoDerecho:
         # Common CLI tools to check
         clis = ["npm", "git", "docker", "python", "pip", "cargo", "go", "terraform", "kubectl", "gcloud"]
 
-        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        skills_dir = os.path.join(project_root, "cognitivo", "skills")
-        os.makedirs(skills_dir, exist_ok=True)
-
         for cli in clis:
             # Check if command is available in PATH
             cli_path = shutil.which(cli)
@@ -157,7 +154,6 @@ class ContextoDerecho:
                 logger.debug(f"CLI '{cli}' found at: {cli_path}")
                 # Check if we already have a tool script for this CLI
                 tool_filename = f"{cli}_tool.py"
-                tool_path = os.path.join(skills_dir, tool_filename)
 
                 # Check if it's already running in current processes
                 is_running = False
@@ -169,7 +165,7 @@ class ContextoDerecho:
                 except Exception:
                     pass
 
-                if not os.path.exists(tool_path):
+                if not paths.skill_exists(tool_filename):
                     logger.info(
                         f"⚡ [Zapatilla Eléctrica] Detected installed CLI '{cli}' without matching skill script. Triggering auto-training..."
                     )
