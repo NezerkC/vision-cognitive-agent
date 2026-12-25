@@ -17,6 +17,7 @@ logs/
 # Caches and runtime state
 .atl/
 config/.health_status.json
+.sensory_consent.json
 memoria_activa/
 archivo_profundo/
 basal_ganglia.json

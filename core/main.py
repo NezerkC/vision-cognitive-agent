@@ -16,6 +16,7 @@ if PROJECT_ROOT not in sys.path:
 
 from core import __version__, paths  # noqa: E402
 from core.arranque import is_mock, load_modos_mock  # noqa: E402
+from core.consentimiento import reset_consent  # noqa: E402
 
 # Relayed service output (progress bars, emojis) may not fit the console codec (cp1252 on Windows).
 if hasattr(sys.stdout, "reconfigure"):
@@ -233,6 +234,9 @@ class BrainstemWatchdog:
             await asyncio.sleep(3)
 
     async def start(self):
+        # Consent lasts one run; forget it before any sense can read it.
+        reset_consent()
+
         # 0. Start the health status writer
         self.tasks.append(asyncio.create_task(self.write_health_status()))
 

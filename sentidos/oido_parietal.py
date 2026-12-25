@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from core import paths
+from core.consentimiento import has_consent
 
 # Configure logging
 logging.basicConfig(
@@ -16,6 +17,9 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 logger = logging.getLogger("OidoParietal")
+
+# How often to check for consent (or a mode change) while not listening.
+CONSENT_POLL_SECONDS = 0.5
 
 # Attempt to load optional speech recognition packages safely
 sr = None
@@ -60,7 +64,11 @@ class OidoParietal:
         self.unavailable_reason: str | None = None
         if self.force_mock:
             logger.info("Oído Parietal initialized in MOCK mode (config/arranque.yaml).")
-            return
+        else:
+            self.load_model()
+
+    def load_model(self):
+        """Load Whisper, or set unavailable_reason. Does not touch the microphone."""
         missing = [
             name
             for name, module in (("SpeechRecognition", sr), ("PyAudio", pyaudio), ("faster-whisper", faster_whisper))
@@ -79,6 +87,10 @@ class OidoParietal:
         except Exception as e:
             self.unavailable_reason = f"no se pudo cargar el modelo Whisper '{self.whisper_model}': {e}"
             logger.error(f"Oído Parietal no puede escuchar: {self.unavailable_reason}")
+
+    def may_listen(self) -> bool:
+        """The microphone is only opened in real mode and with the user's consent."""
+        return not self.force_mock and has_consent("oido_parietal")
 
     async def announce_unavailable(self, writer):
         """Tell the HUD why listening is off instead of idling as if everything worked."""
@@ -148,8 +160,9 @@ class OidoParietal:
         """
         if "--mock" not in sys.argv:
             logger.info("[Oído Parietal] Running silent idle loop (no microphone hardware available).")
-            while True:
-                await asyncio.sleep(60)
+            while self.force_mock:
+                await asyncio.sleep(CONSENT_POLL_SECONDS)
+            return
 
         mock_commands = ["abre notepad", "corre un script de prueba", "hola vision, reporta el estado actual"]
         cmd_idx = 0
@@ -176,7 +189,7 @@ class OidoParietal:
                 await writer.drain()
             except Exception as e:
                 logger.error(f"Failed to publish mock transcription: {e}")
-                break
+                raise
 
     async def reader_daemon(self, reader):
         """
@@ -230,6 +243,60 @@ class OidoParietal:
         except Exception as e:
             logger.error(f"Reader daemon error: {e}")
 
+    async def listen_loop(self, writer):
+        """Capture and transcribe speech until consent is withdrawn or the sense switches to mock mode."""
+        r = sr.Recognizer()
+        r.energy_threshold = self.energy_threshold
+        r.dynamic_energy_threshold = self.dynamic_energy_threshold
+        mic = sr.Microphone(device_index=self.input_device_index)
+        loop = asyncio.get_running_loop()
+
+        def calibrate_sync():
+            with mic as source:
+                r.adjust_for_ambient_noise(source, duration=1.0)
+
+        def listen_sync():
+            with mic as source:
+                return r.listen(source, timeout=1.0, phrase_time_limit=5.0)
+
+        await loop.run_in_executor(self.executor, calibrate_sync)
+        logger.info("Microphone listener calibrated. Starting listening loop...")
+
+        while self.may_listen():
+            # If paused, skip listening and just wait
+            if self.pausado:
+                await asyncio.sleep(0.5)
+                continue
+
+            logger.info("Listening for voice input...")
+            try:
+                # Use timeout so pause and consent can be checked between listen attempts
+                audio = await loop.run_in_executor(self.executor, listen_sync)
+            except sr.WaitTimeoutError:
+                # No speech detected within timeout — just loop
+                continue
+
+            # Consent may have been withdrawn while recording: discard the audio.
+            if audio is None or not self.may_listen():
+                continue
+
+            logger.info("Voice input captured. Transcribing...")
+
+            # Run Whisper transcription in executor to keep event loop responsive
+            text = await loop.run_in_executor(self.executor, self.transcribe_audio_sync, audio)
+
+            if text and self.may_listen():
+                logger.info(f"[Oído Parietal] Transcribed text: '{text}'")
+                payload = {
+                    "action": "publish",
+                    "topic": "canal.sensorial.audio.transcripcion",
+                    "data": {"transcripcion": text, "timestamp": time.time(), "mock": False},
+                }
+                writer.write((json.dumps(payload) + "\n").encode("utf-8"))
+                await writer.drain()
+
+        logger.info("Stopped listening: no consent or mock mode.")
+
     async def run(self):
         while True:
             try:
@@ -247,62 +314,23 @@ class OidoParietal:
                 # Start background reader daemon to intercept system commands
                 asyncio.create_task(self.reader_daemon(reader))
 
-                if self.unavailable_reason and not self.force_mock:
-                    await self.announce_unavailable(writer)
-                    # Stay connected for reload/shutdown commands, but never pretend to listen.
-                    while True:
-                        await asyncio.sleep(60)
-                elif self.force_mock:
-                    await self.run_mock_loop(writer)
-                else:
-                    # Real microphone capture loop using SpeechRecognition
-                    r = sr.Recognizer()
-                    r.energy_threshold = self.energy_threshold
-                    r.dynamic_energy_threshold = self.dynamic_energy_threshold
-
-                    mic = sr.Microphone(device_index=self.input_device_index)
-
-                    logger.info("Microphone listener calibrated. Starting listening loop...")
-                    with mic as source:
-                        r.adjust_for_ambient_noise(source, duration=1.0)
-
-                    loop = asyncio.get_running_loop()
-
-                    def listen_sync():
-                        with mic as source:
-                            return r.listen(source, timeout=1.0, phrase_time_limit=5.0)
-
-                    while True:
-                        # If paused, skip listening and just wait
-                        if self.pausado:
-                            await asyncio.sleep(0.5)
-                            continue
-
-                        logger.info("Listening for voice input...")
-                        try:
-                            # Use timeout so pause flag can be checked between listen attempts
-                            audio = await loop.run_in_executor(self.executor, listen_sync)
-                        except sr.WaitTimeoutError:
-                            # No speech detected within timeout — just loop
-                            continue
-
-                        if audio is None:
-                            continue
-
-                        logger.info("Voice input captured. Transcribing...")
-
-                        # Run Whisper transcription in executor to keep event loop responsive
-                        text = await loop.run_in_executor(self.executor, self.transcribe_audio_sync, audio)
-
-                        if text:
-                            logger.info(f"[Oído Parietal] Transcribed text: '{text}'")
-                            payload = {
-                                "action": "publish",
-                                "topic": "canal.sensorial.audio.transcripcion",
-                                "data": {"transcripcion": text, "timestamp": time.time(), "mock": False},
-                            }
-                            writer.write((json.dumps(payload) + "\n").encode("utf-8"))
-                            await writer.drain()
+                announced = False
+                while True:
+                    if self.force_mock:
+                        await self.run_mock_loop(writer)
+                    elif self.unavailable_reason:
+                        # Stay connected for reload/shutdown commands, but never pretend to listen.
+                        if not announced:
+                            await self.announce_unavailable(writer)
+                            announced = True
+                        await asyncio.sleep(1)
+                    elif self.model is None:
+                        # Started in mock mode and was switched to real afterwards.
+                        await asyncio.get_running_loop().run_in_executor(self.executor, self.load_model)
+                    elif self.may_listen():
+                        await self.listen_loop(writer)
+                    else:
+                        await asyncio.sleep(CONSENT_POLL_SECONDS)
 
             except Exception as e:
                 logger.error(f"Error in OidoParietal loop: {e}. Reconnecting in 5 seconds...")

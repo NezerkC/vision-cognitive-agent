@@ -26,6 +26,7 @@ from cognitivo.modelo_vision import HARDWARE_CONFIG_PATH, resolve_vision_model
 from core import paths
 from core.adapters.posterior_store import JsonPosteriorStore
 from core.arranque import is_mock
+from core.consentimiento import ACCEPTED, DENIED, PENDING, read_consent, write_consent
 from core.domain.basal_ganglia import summarize
 from core.homeostasis import get_default_homeostat
 from memoria.lancedb_manager import read_embedder_id
@@ -825,8 +826,6 @@ PERIPHERAL_SENSES_META: dict[str, dict[str, str]] = {
     },
 }
 
-_sensory_consent_state: dict[str, str] = {sense: "pending" for sense in PERIPHERAL_SENSES_META}
-
 
 def _load_arranque_config() -> tuple[str, dict]:
     arr_path = _config_file("arranque.yaml")
@@ -845,13 +844,14 @@ def _load_arranque_config() -> tuple[str, dict]:
 def _build_sensory_permissions_snapshot() -> dict:
     _, cfg = _load_arranque_config()
     modos_mock = cfg.get("modos_mock", {})
+    stored = read_consent()
     permisos = {}
     pendientes = []
 
     for sense_key, meta in PERIPHERAL_SENSES_META.items():
         mocked = is_mock(modos_mock, sense_key)  # an unlisted sense runs for real
-        consent = _sensory_consent_state.get(sense_key, "pending")
-        requires_approval = consent == "pending"
+        consent = stored.get(sense_key, PENDING)
+        requires_approval = consent == PENDING
         if requires_approval:
             pendientes.append(sense_key)
         permisos[sense_key] = {
@@ -925,16 +925,22 @@ async def post_sentidos_permisos(request: Request):
         arr_path, cfg = _load_arranque_config()
         modos_mock = cfg.setdefault("modos_mock", {})
 
-        new_consent_status = "accepted" if decision == "accept" else "denied"
+        new_consent_status = ACCEPTED if decision == "accept" else DENIED
         new_mock_value = decision != "accept"
 
+        # A denial applies first and an acceptance last, so a failure in between never leaves a sense allowed.
+        if new_consent_status == DENIED:
+            write_consent(target_senses, DENIED)
+
         for s in target_senses:
-            _sensory_consent_state[s] = new_consent_status
             modos_mock[s] = new_mock_value
 
         os.makedirs(os.path.dirname(arr_path), exist_ok=True)
         with open(arr_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(cfg, f, default_flow_style=False)
+
+        if new_consent_status == ACCEPTED:
+            write_consent(target_senses, ACCEPTED)
 
         snapshot = _build_sensory_permissions_snapshot()
         event_payload = {
@@ -988,10 +994,9 @@ async def solicitar_permiso_sentidos(request: Request):
         motivo = str(body.get("motivo", "Activación de sentidos periféricos en modo real solicitada por el sistema."))
 
         if sentido == "todos":
-            for s in PERIPHERAL_SENSES_META:
-                _sensory_consent_state[s] = "pending"
+            write_consent(PERIPHERAL_SENSES_META, PENDING)
         elif sentido in PERIPHERAL_SENSES_META:
-            _sensory_consent_state[sentido] = "pending"
+            write_consent([sentido], PENDING)
         else:
             return JSONResponse(
                 status_code=400,

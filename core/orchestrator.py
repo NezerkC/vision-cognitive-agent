@@ -31,6 +31,7 @@ from core.adapters.lance_consolidation import LanceConsolidationStore
 from core.adapters.llm_reflector import LLMReflector
 from core.amigdala import Amigdala
 from core.arranque import is_mock, load_modos_mock
+from core.consentimiento import reset_consent
 from core.consolidation import Consolidator
 from core.domain.consolidation import ConsolidationConfig
 from core.homeostasis import get_default_homeostat
@@ -118,6 +119,9 @@ class BrainstemOrchestrator:
         logger.info("============================================================")
         logger.info("🧠 Visión OS — Iniciando Orquestador Cerebral Unificado")
         logger.info("============================================================")
+
+        # Consent lasts one run; forget it before any sense can read it.
+        reset_consent()
 
         # 1. Start TCP Bridge on port 5000 for external/legacy tools
         if self.enable_tcp_bridge:

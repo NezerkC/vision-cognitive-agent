@@ -10,6 +10,7 @@ import mss
 from PIL import Image, ImageChops, ImageStat
 
 from core import paths
+from core.consentimiento import has_consent
 
 # Attempt to load OpenCV
 cv2 = None
@@ -27,6 +28,8 @@ logging.basicConfig(
 logger = logging.getLogger("VisionParietal")
 
 CONFIG_PATH = str(paths.config_path("hardware_interfaces.json"))
+# How often to check for consent while there is none.
+CONSENT_POLL_SECONDS = 0.5
 
 
 class ScreenCaptureError(RuntimeError):
@@ -93,6 +96,20 @@ class VisionParietal:
             )
         except Exception as e:
             logger.warning(f"Failed to load config: {e}. Using default values.")
+
+    def may_capture(self) -> bool:
+        """Real captures need the user's consent; mock frames show nothing private."""
+        return self.force_mock or has_consent("vision_parietal")
+
+    def release_camera(self):
+        """Close the camera (and turn its light off)."""
+        if self.cap is None:
+            return
+        try:
+            self.cap.release()
+        except Exception as e:
+            logger.warning(f"Error releasing the camera: {e}")
+        self.cap = None
 
     def capture_camera(self) -> str:
         """
@@ -297,6 +314,11 @@ class VisionParietal:
                 while True:
                     loop_start = time.time()
 
+                    if not self.may_capture():
+                        self.release_camera()
+                        await asyncio.sleep(CONSENT_POLL_SECONDS)
+                        continue
+
                     if self.pausado:
                         await asyncio.sleep(0.5)
                         continue
@@ -313,6 +335,10 @@ class VisionParietal:
                     screen_changed = self.has_changed(img)
 
                     cam_b64 = await loop.run_in_executor(None, self.capture_camera)
+
+                    # Consent may have been withdrawn during the capture.
+                    if not self.may_capture():
+                        continue
 
                     if screen_changed or cam_b64:
                         logger.info("Visual change or camera frame detected. Processing and transmitting...")
