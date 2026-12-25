@@ -1,21 +1,29 @@
 import { useEffect } from 'react';
 import { useSettingsStore } from '../../stores/useSettingsStore';
-import { Files, Search, GitBranch, Blocks, MessageSquare, Settings, BookOpen, Kanban, Cpu } from 'lucide-react';
+import { SIDEBAR_TABS, TAB_TITLES, resolveTab, type SidebarTab } from '../../lib/navigation';
+import { Files, GitBranch, MessageSquare, Search, Settings, BookOpen, Cpu, type LucideIcon } from 'lucide-react';
+
+const TAB_ICONS: Record<SidebarTab, LucideIcon> = {
+  explorer: Files,
+  notebooks: BookOpen,
+  models: Cpu,
+  search: Search,
+  git: GitBranch,
+  chat: MessageSquare,
+};
 
 export default function ActivityBar() {
   const setSettingsOpen = useSettingsStore((state) => state.setSettingsModalOpen);
-  const activeTab = useSettingsStore((state) => state.activeSidebarTab);
+  const activeTab = useSettingsStore((state) => resolveTab(state.activeSidebarTab));
   const setActiveTab = useSettingsStore((state) => state.setActiveSidebarTab);
   const isSidebarVisible = useSettingsStore((state) => state.isSidebarVisible);
   const toggleSidebar = useSettingsStore((state) => state.toggleSidebar);
-  const setSidebarVisible = useSettingsStore((state) => state.setSidebarVisible);
 
-  const handleTabClick = (tab: string) => {
+  const handleTabClick = (tab: SidebarTab) => {
     if (activeTab === tab && isSidebarVisible) {
       toggleSidebar();
     } else {
       setActiveTab(tab);
-      setSidebarVisible(true);
     }
   };
 
@@ -30,66 +38,29 @@ export default function ActivityBar() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [toggleSidebar]);
 
+  const renderTab = (tab: SidebarTab) => {
+    const Icon = TAB_ICONS[tab];
+    const isActive = activeTab === tab && isSidebarVisible;
+    return (
+      <button
+        key={tab}
+        className={`act-btn ${isActive ? 'active' : ''}`}
+        onClick={() => handleTabClick(tab)}
+        title={TAB_TITLES[tab]}
+        aria-label={TAB_TITLES[tab]}
+        aria-pressed={isActive}
+      >
+        <Icon size={22} strokeWidth={1.5} />
+      </button>
+    );
+  };
+
   return (
     <div className="activitybar select-none">
-      <button 
-        className={`act-btn ${activeTab === 'explorer' && isSidebarVisible ? 'active' : ''}`} 
-        onClick={() => handleTabClick('explorer')}
-        title="Explorador (Ctrl+B)"
-      >
-        <Files size={22} strokeWidth={1.5} />
-      </button>
-      <button 
-        className={`act-btn ${activeTab === 'notebooks' && isSidebarVisible ? 'active' : ''}`} 
-        onClick={() => handleTabClick('notebooks')}
-        title="Cuadernos (NotebookLM)"
-      >
-        <BookOpen size={22} strokeWidth={1.5} />
-      </button>
-      <button 
-        className={`act-btn ${activeTab === 'agents' && isSidebarVisible ? 'active' : ''}`} 
-        onClick={() => handleTabClick('agents')}
-        title="Plan de Agentes (Kanban)"
-      >
-        <Kanban size={22} strokeWidth={1.5} />
-      </button>
-      <button 
-        className={`act-btn ${activeTab === 'models' && isSidebarVisible ? 'active' : ''}`} 
-        onClick={() => handleTabClick('models')}
-        title="Modelos para tu PC"
-      >
-        <Cpu size={22} strokeWidth={1.5} />
-      </button>
-      <button 
-        className={`act-btn ${activeTab === 'search' && isSidebarVisible ? 'active' : ''}`} 
-        onClick={() => handleTabClick('search')}
-        title="Buscar"
-      >
-        <Search size={22} strokeWidth={1.5} />
-      </button>
-      <button 
-        className={`act-btn ${activeTab === 'git' && isSidebarVisible ? 'active' : ''}`} 
-        onClick={() => handleTabClick('git')}
-        title="Control de versiones"
-      >
-        <GitBranch size={22} strokeWidth={1.5} />
-      </button>
-      <button 
-        className={`act-btn ${activeTab === 'extensions' && isSidebarVisible ? 'active' : ''}`} 
-        onClick={() => handleTabClick('extensions')}
-        title="Extensiones"
-      >
-        <Blocks size={22} strokeWidth={1.5} />
-      </button>
+      {SIDEBAR_TABS.filter((tab) => tab !== 'chat').map(renderTab)}
       <div className="spacer"></div>
-      <button 
-        className={`act-btn ai-btn ${activeTab === 'chat' && isSidebarVisible ? 'active' : ''}`} 
-        onClick={() => handleTabClick('chat')}
-        title="Chat con IA (Ctrl+L)"
-      >
-        <MessageSquare size={22} strokeWidth={1.5} />
-      </button>
-      <button className="act-btn" onClick={() => setSettingsOpen(true)} title="Configuración">
+      {renderTab('chat')}
+      <button className="act-btn" onClick={() => setSettingsOpen(true)} title="Configuración" aria-label="Configuración">
         <Settings size={22} strokeWidth={1.5} />
       </button>
     </div>

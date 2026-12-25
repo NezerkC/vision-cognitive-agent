@@ -2,9 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
 interface SettingsState {
-  // LLM Router
-  routingStrategy: string;
-  effortLevel: string;
+  // Chat model
   provider: string;
   model: string; // Active model (deprecated in favor of providerModels soon, but kept for compatibility)
   providerModels: Record<string, string>;
@@ -12,24 +10,6 @@ interface SettingsState {
   apiKeys: Record<string, string>;
   endpoints: Record<string, string>;
   
-  // Oído (Mic)
-  oidoMock: boolean;
-  oidoDevice: string;
-  oidoThreshold: number;
-  oidoWhisper: string;
-  
-  // Habla (TTS)
-  hablaMock: boolean;
-  hablaDevice: string;
-  hablaTts: string;
-  
-  // Visión (Cámara)
-  visionCamaraActiva: boolean;
-  visionCamaraDevice: string;
-  
-  // Perfil Nervioso
-  perfilNervioso: string;
-
   // Permisos del Agente (Build / Tools)
   permissionLevel: 'read_only' | 'ask' | 'auto';
 
@@ -41,10 +21,9 @@ interface SettingsState {
   setSidebarVisible: (visible: boolean) => void;
   activeSidebarTab: string;
   setActiveSidebarTab: (tab: string) => void;
+
   isTerminalOpen: boolean;
   setTerminalOpen: (isOpen: boolean) => void;
-  llmMode: 'free' | 'hybrid' | 'paid';
-  setLlmMode: (mode: 'free' | 'hybrid' | 'paid') => void;
 
   // Workspace / Gestor de Proyectos
   currentWorkspacePath: string;
@@ -70,7 +49,7 @@ interface SettingsState {
   customBatPresets: { id: string; name: string; config: any }[];
 
   // Acciones
-  setSetting: <K extends keyof Omit<SettingsState, 'setSetting' | 'setApiKey' | 'setProviderModel' | 'setSettingsModalOpen' | 'setActiveSidebarTab' | 'setTerminalOpen' | 'setLlmMode' | 'setEndpoint' | 'addCustomBatPreset'>>(key: K, value: SettingsState[K]) => void;
+  setSetting: <K extends keyof Omit<SettingsState, 'setSetting' | 'setApiKey' | 'setProviderModel' | 'setSettingsModalOpen' | 'setActiveSidebarTab' | 'setTerminalOpen' | 'setEndpoint' | 'addCustomBatPreset'>>(key: K, value: SettingsState[K]) => void;
   setApiKey: (provider: string, key: string) => void;
   setEndpoint: (provider: string, url: string) => void;
   setProviderModel: (provider: string, model: string) => void;
@@ -87,10 +66,9 @@ export const useSettingsStore = create<SettingsState>()(
       setSidebarVisible: (visible) => set({ isSidebarVisible: visible }),
       activeSidebarTab: 'explorer',
       setActiveSidebarTab: (tab) => set({ activeSidebarTab: tab, isSidebarVisible: true }),
+
       isTerminalOpen: true,
       setTerminalOpen: (isOpen) => set({ isTerminalOpen: isOpen }),
-      llmMode: 'hybrid',
-      setLlmMode: (mode) => set({ llmMode: mode }),
 
       // Workspace / Gestor de Proyectos
       currentWorkspacePath: 'C:\\Users\\lolpl\\Desktop\\02_Proyectos_Dev\\vision-cognitive-agent',
@@ -102,8 +80,6 @@ export const useSettingsStore = create<SettingsState>()(
         const filtered = (state.recentProjects || []).filter(p => p !== path);
         return { recentProjects: [path, ...filtered].slice(0, 8) };
       }),
-      routingStrategy: 'locales',
-      effortLevel: 'esfuerzo_medio',
       provider: 'ollama',
       model: 'llama3.2:latest',
       providerModels: {
@@ -120,19 +96,6 @@ export const useSettingsStore = create<SettingsState>()(
         lmstudio: 'http://localhost:1234/v1'
       },
       
-      oidoMock: true,
-      oidoDevice: 'default',
-      oidoThreshold: 300,
-      oidoWhisper: 'base',
-      
-      hablaMock: true,
-      hablaDevice: 'default',
-      hablaTts: 'edge-tts',
-      
-      visionCamaraActiva: false,
-      visionCamaraDevice: 'default',
-      
-      perfilNervioso: 'equilibrado',
       permissionLevel: 'ask',
       
       // Motor Local (Llama.cpp / Ollama / LM Studio)

@@ -8,20 +8,20 @@ import TitleBar from './components/Layout/TitleBar';
 import ActivityBar from './components/Layout/ActivityBar';
 import StatusBar from './components/Layout/StatusBar';
 import MenuBar from './components/Layout/MenuBar';
+import { resolveTab } from './lib/navigation';
 
 // Carga diferida de componentes
 const SidebarComponents = React.lazy(() => import('./components/Sidebar/SidebarComponents'));
 const CognitiveEditor = React.lazy(() => import('./components/Editor/CognitiveEditor'));
 const IntegratedTerminal = React.lazy(() => import('./components/Terminal/IntegratedTerminal'));
 const Radar3D = React.lazy(() => import('./components/Memory/Radar3D'));
-const AgentsSynapticView = React.lazy(() => import('./components/Agents/AgentsSynapticView'));
 const ModelFinderView = React.lazy(() => import('./components/Models/ModelFinderView'));
 
 export default function App() {
   const isSettingsOpen = useSettingsStore((state) => state.isSettingsModalOpen);
   const setSettingsOpen = useSettingsStore((state) => state.setSettingsModalOpen);
   const isTerminalOpen = useSettingsStore((state) => state.isTerminalOpen);
-  const activeSidebarTab = useSettingsStore((state) => state.activeSidebarTab);
+  const activeSidebarTab = useSettingsStore((state) => resolveTab(state.activeSidebarTab));
 
   // Persist panel layouts across reloads (localStorage); replaces the pre-v4 autoSaveId prop.
   const mainLayout = useDefaultLayout({ id: 'vision-layout' });
@@ -52,26 +52,22 @@ export default function App() {
             <div className="editor-area">
               <Group orientation="vertical" defaultLayout={editorLayout.defaultLayout} onLayoutChanged={editorLayout.onLayoutChanged}>
                 <Panel id="editor-main-panel" defaultSize={isTerminalOpen ? "70%" : "100%"} minSize="20%">
-                  {activeSidebarTab === 'agents' ? (
-                    <Suspense fallback={<div className="editor-placeholder">Cargando Mapa Cerebral Sináptico...</div>}>
-                      <AgentsSynapticView />
-                    </Suspense>
-                  ) : activeSidebarTab === 'models' ? (
+                  {activeSidebarTab === 'models' ? (
                     <Suspense fallback={<div className="editor-placeholder">Cargando buscador de modelos...</div>}>
                       <ModelFinderView />
                     </Suspense>
                   ) : (
-                    <Suspense fallback={<div className="editor-placeholder">Cargando Editor...</div>}>
+                    <Suspense fallback={<div className="editor-placeholder">Cargando editor...</div>}>
                       <CognitiveEditor />
                     </Suspense>
                   )}
                 </Panel>
-                
+
                 {isTerminalOpen && (
                   <Panel id="terminal-panel" defaultSize="30%" minSize="10%" className="terminal-panel">
                     <div className="terminal-header">
-                      <span>TERMINAL — bash</span>
-                      <span className="close-term" onClick={() => useSettingsStore.getState().setTerminalOpen(false)}>✕</span>
+                      <span>TERMINAL — PowerShell</span>
+                      <button className="close-term" onClick={() => useSettingsStore.getState().setTerminalOpen(false)} aria-label="Cerrar terminal">✕</button>
                     </div>
                     <Suspense fallback={<div className="terminal-output">Iniciando terminal...</div>}>
                       <IntegratedTerminal />
@@ -82,14 +78,14 @@ export default function App() {
             </div>
           </Panel>
 
-          {/* Panel Derecho: Chat & Radar */}
+          {/* Panel Derecho: Memoria */}
           <Panel id="chat-panel" defaultSize="20%" minSize="15%">
             <div className="chat-panel">
               <div className="chat-header">
                 <div className="title">Memoria y Contexto (Radar 4D)</div>
               </div>
-              <div className="flex-1 relative bg-black/50">
-                <Suspense fallback={<div className="h-full flex items-center justify-center text-gray-500">Iniciando Radar...</div>}>
+              <div className="flex-1 min-h-0 overflow-hidden relative bg-black/50">
+                <Suspense fallback={<div className="h-full flex items-center justify-center text-gray-500">Cargando memoria...</div>}>
                   <Radar3D />
                 </Suspense>
               </div>

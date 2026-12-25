@@ -66,11 +66,31 @@ pub fn resolve_for_write(root: &Path, requested: &str) -> Result<PathBuf, String
     if !rest.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(outside_error(requested));
     }
-    let target = base.join(rest);
+    let target = if rest.as_os_str().is_empty() {
+        base
+    } else {
+        base.join(rest)
+    };
     if target.is_dir() {
         return Err(format!("La ruta es una carpeta: {requested}"));
     }
     Ok(target)
+}
+
+/// Strips the Windows verbatim prefix (`\\?\` or `\\?\UNC\`) so dialogs and child shells see normal paths.
+pub fn display_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(drive) = raw.strip_prefix(r"\\?\") {
+                return PathBuf::from(drive);
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Text shown in the native confirmation dialog before running a shell command.
@@ -79,7 +99,7 @@ pub fn describe_command(command: &str, cwd: &Path) -> String {
     format!(
         "Vision Studio quiere ejecutar este comando de PowerShell:\n\n{}\n\nCarpeta: {}",
         command,
-        cwd.display()
+        display_path(cwd).display()
     )
 }
 
@@ -180,6 +200,50 @@ mod tests {
         assert_eq!(
             resolve_for_write(&root, "src/main.py").unwrap(),
             root.join("src").join("main.py")
+        );
+    }
+
+    #[test]
+    fn resolve_for_write_existing_file_is_writable_on_disk() {
+        let (_dir, root) = workspace();
+        let nested = root.join("sub carpeta");
+        fs::create_dir_all(&nested).unwrap();
+        let special = nested.join("nota #1 año.txt");
+        fs::write(&special, "inicial").unwrap();
+
+        let existing = resolve_for_write(&root, "src/main.py").unwrap();
+        fs::write(&existing, "x = 2").unwrap();
+        assert_eq!(fs::read_to_string(root.join("src").join("main.py")).unwrap(), "x = 2");
+
+        let special_target = resolve_for_write(&root, special.to_str().unwrap()).unwrap();
+        fs::write(&special_target, "editado ñ").unwrap();
+        assert_eq!(fs::read_to_string(&special).unwrap(), "editado ñ");
+    }
+
+    #[test]
+    fn command_description_omits_windows_verbatim_prefix() {
+        let (_dir, root) = workspace();
+        let text = describe_command("Get-Location", &root);
+        assert!(
+            !text.contains(r"\\?\"),
+            "verbatim prefix leaked into dialog text: {text}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn display_path_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\C:\Users\demo\proyecto")),
+            PathBuf::from(r"C:\Users\demo\proyecto")
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            display_path(Path::new(r"C:\Users\demo")),
+            PathBuf::from(r"C:\Users\demo")
         );
     }
 

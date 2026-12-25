@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Folder, FolderOpen, FileText, ChevronRight, ChevronDown, RefreshCw, FileCode, FileJson, FileType } from 'lucide-react';
 import { useSettingsStore } from '../../stores/useSettingsStore';
+import { openInEditor } from '../../lib/editorActions';
 
 interface FileNode {
   name: string;
@@ -46,13 +47,15 @@ function FileTreeNode({ node, level = 0 }: { node: FileNode; level?: number }) {
   }
 
   return (
-    <div 
-      className="flex items-center gap-1.5 cursor-pointer hover:bg-[#2a2d2e] py-1 px-1 rounded transition-colors text-xs text-gray-300 hover:text-white"
+    <button
+      onClick={() => void openInEditor(node.path)}
+      title={node.path}
+      className="w-full text-left flex items-center gap-1.5 cursor-pointer hover:bg-[#2a2d2e] py-1 px-1 rounded transition-colors text-xs text-gray-300 hover:text-white"
       style={{ paddingLeft: `${level * 12 + 18}px` }}
     >
       {getFileIcon(node.name)}
       <span className="truncate">{node.name}</span>
-    </div>
+    </button>
   );
 }
 

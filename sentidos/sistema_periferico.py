@@ -29,6 +29,7 @@ from core.arranque import is_mock
 from core.domain.basal_ganglia import summarize
 from core.homeostasis import get_default_homeostat
 from memoria.lancedb_manager import read_embedder_id
+from sentidos import git_local
 from sentidos.credenciales import guardar_credencial, leer_credenciales_enmascaradas
 from sentidos.limites_subida import read_upload_limited
 from sentidos.rutas_modelos import router as model_finder_router
@@ -1806,6 +1807,26 @@ async def api_workspace_clone_git(request: Request):
     except Exception as e:
         logger.error(f"Error en git clone: {e}")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+@app.get("/api/workspace/git")
+async def api_workspace_git_status():
+    try:
+        return await asyncio.to_thread(git_local.read_status, _workspace_root())
+    except git_local.GitError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+
+
+@app.post("/api/workspace/git/commit")
+async def api_workspace_git_commit(request: Request):
+    body = await request.json()
+    files, message = body.get("files"), body.get("message")
+    if not isinstance(files, list) or not all(isinstance(f, str) for f in files) or not isinstance(message, str):
+        raise HTTPException(status_code=400, detail="files debe ser una lista de rutas y message un texto.")
+    try:
+        return await asyncio.to_thread(git_local.commit, _workspace_root(), files, message)
+    except git_local.GitError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
 
 
 async def run_server():

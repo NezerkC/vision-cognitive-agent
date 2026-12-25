@@ -10,8 +10,8 @@ use tauri::{AppHandle, RunEvent, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use workspace::{
-    describe_command, resolve_existing, resolve_for_write, validate_workspace_root, WorkspaceState,
-    MAX_READ_BYTES,
+    describe_command, display_path, resolve_existing, resolve_for_write, validate_workspace_root,
+    WorkspaceState, MAX_READ_BYTES,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -52,7 +52,7 @@ async fn set_workspace(
     path: String,
 ) -> Result<String, String> {
     let root = validate_workspace_root(Path::new(&path))?;
-    let shown = root.display().to_string();
+    let shown = display_path(&root).display().to_string();
     if state.root().ok().as_deref() == Some(root.as_path()) {
         return Ok(shown);
     }
@@ -108,8 +108,32 @@ async fn write_file_content(
     fs::write(&file_path, content).map_err(|e| format!("Error al escribir archivo: {}", e))?;
     Ok(format!(
         "Archivo guardado correctamente en: {}",
-        file_path.display()
+        display_path(&file_path).display()
     ))
+}
+
+/// Runs one PowerShell command in `work_dir` with UTF-8 output and no flashing console window on Windows.
+fn run_powershell(command: &str, work_dir: &Path) -> Result<ExecutionResult, String> {
+    let script = format!(
+        "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n{command}"
+    );
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .current_dir(display_path(work_dir));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Error al ejecutar comando PowerShell: {}", e))?;
+    Ok(ExecutionResult {
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        exit_code: output.status.code().unwrap_or(-1),
+    })
 }
 
 /// Runs a PowerShell command inside the workspace after the user confirms it in a native dialog.
@@ -129,7 +153,7 @@ async fn execute_powershell_command(
     if !work_dir.is_dir() {
         return Err(format!(
             "El directorio de trabajo no es una carpeta: {}",
-            work_dir.display()
+            display_path(&work_dir).display()
         ));
     }
 
@@ -145,21 +169,9 @@ async fn execute_powershell_command(
         return Err("El usuario rechazó la ejecución del comando.".to_string());
     }
 
-    let output = tauri::async_runtime::spawn_blocking(move || {
-        Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &command])
-            .current_dir(work_dir)
-            .output()
-    })
-    .await
-    .map_err(|e| format!("Error al ejecutar comando PowerShell: {}", e))?
-    .map_err(|e| format!("Error al ejecutar comando PowerShell: {}", e))?;
-
-    Ok(ExecutionResult {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
-    })
+    tauri::async_runtime::spawn_blocking(move || run_powershell(&command, &work_dir))
+        .await
+        .map_err(|e| format!("Error al ejecutar comando PowerShell: {}", e))?
 }
 
 #[tauri::command]
@@ -230,4 +242,30 @@ pub fn run() {
                 backend_sidecar::stop(app);
             }
         });
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_powershell_preserves_utf8_cwd_and_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("carpeta prueba ñandú");
+        fs::create_dir_all(&folder).unwrap();
+        let canonical = fs::canonicalize(&folder).unwrap();
+
+        let res = run_powershell(
+            "(Get-Location).Path; Write-Output 'áéíóú ñandú café'",
+            &canonical,
+        )
+        .unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert!(res.stdout.contains("carpeta prueba ñandú"), "stdout: {}", res.stdout);
+        assert!(!res.stdout.contains(r"\\?\"), "stdout: {}", res.stdout);
+        assert!(res.stdout.contains("áéíóú ñandú café"), "stdout: {}", res.stdout);
+
+        let failed = run_powershell("exit 7", &canonical).unwrap();
+        assert_eq!(failed.exit_code, 7);
+    }
 }

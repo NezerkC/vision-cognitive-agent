@@ -23,19 +23,10 @@ export interface TelemetryData {
   disks?: { name: string; freeGb: number; totalGb: number; percent: number }[];
 }
 
+/** Affective state the backend derives from homeostasis (core/domain/homeostasis.py). */
 export interface EmotionState {
   estado: string;
   intensidad: number;
-  rueda_plutchik?: {
-    alegria?: number;
-    confianza?: number;
-    miedo?: number;
-    sorpresa?: number;
-    tristeza?: number;
-    disgusto?: number;
-    ira?: number;
-    anticipacion?: number;
-  };
 }
 
 interface TelemetryStore {
@@ -47,7 +38,7 @@ interface TelemetryStore {
   setTelemetryData: (data: {
     gpu_name?: string | null;
     telemetry?: TelemetryData;
-    emotion?: EmotionState;
+    emotion?: EmotionState | null;
     memory_nodes?: MemoryNode4D[];
   }) => void;
   setIsConnected: (connected: boolean) => void;
@@ -57,20 +48,7 @@ interface TelemetryStore {
 export const useWebSocketTelemetry = create<TelemetryStore>((set) => ({
   gpuName: null,
   telemetry: {},
-  emotion: {
-    estado: 'Neutral',
-    intensidad: 0.5,
-    rueda_plutchik: {
-      alegria: 0.5,
-      confianza: 0.7,
-      miedo: 0.1,
-      sorpresa: 0.3,
-      tristeza: 0.0,
-      disgusto: 0.0,
-      ira: 0.0,
-      anticipacion: 0.6,
-    },
-  },
+  emotion: null,
   memoryNodes: [],
   isConnected: false,
 
@@ -78,9 +56,11 @@ export const useWebSocketTelemetry = create<TelemetryStore>((set) => ({
     set((state) => ({
       gpuName: data.gpu_name !== undefined ? data.gpu_name : state.gpuName,
       telemetry: data.telemetry ?? state.telemetry,
-      emotion: data.emotion || state.emotion,
-      memoryNodes: data.memory_nodes && data.memory_nodes.length > 0 ? data.memory_nodes : state.memoryNodes,
+      emotion: data.emotion !== undefined ? data.emotion : state.emotion,
+      memoryNodes: data.memory_nodes ?? state.memoryNodes,
     })),
 
-  setIsConnected: (connected) => set({ isConnected: connected }),
+  // Losing the gateway clears the readings, so the last ones are not shown as current.
+  setIsConnected: (connected) =>
+    set(connected ? { isConnected: true } : { isConnected: false, gpuName: null, telemetry: {}, emotion: null, memoryNodes: [] }),
 }));

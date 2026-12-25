@@ -1,9 +1,10 @@
 import { useState, useRef, useEffect } from 'react';
 import { useSettingsStore } from '../../stores/useSettingsStore';
+import { editHistory, saveActiveFile } from '../../lib/editorActions';
 
 type MenuItem =
   | { divider: true }
-  | { label: string; action?: () => void; shortcut?: string; divider?: false };
+  | { label: string; action: () => void; shortcut?: string; divider?: false };
 
 type Menu = {
   label: string;
@@ -15,66 +16,37 @@ export default function MenuBar() {
   const menuRef = useRef<HTMLDivElement>(null);
   const setSettingsOpen = useSettingsStore((state) => state.setSettingsModalOpen);
   const toggleSidebar = useSettingsStore((state) => state.toggleSidebar);
+  const setTerminalOpen = useSettingsStore((state) => state.setTerminalOpen);
   const setActiveSidebarTab = useSettingsStore((state) => state.setActiveSidebarTab);
 
+  // Every item here does something, and only shortcuts that exist are listed.
   const menus: Menu[] = [
     {
       label: 'Archivo',
       items: [
-        { 
-          label: 'Abrir Carpeta...', 
-          shortcut: 'Ctrl+K Ctrl+O',
-          action: () => {
-            setActiveSidebarTab('explorer');
-          }
-        },
+        { label: 'Abrir carpeta...', action: () => setActiveSidebarTab('explorer') },
+        { label: 'Guardar', shortcut: 'Ctrl+S', action: () => void saveActiveFile() },
         { divider: true },
-        { label: 'Preferencias', action: () => setSettingsOpen(true), shortcut: 'Ctrl+,' }
+        { label: 'Configuración', action: () => setSettingsOpen(true) }
       ]
     },
     {
       label: 'Editar',
       items: [
-        { label: 'Deshacer', shortcut: 'Ctrl+Z' },
-        { label: 'Rehacer', shortcut: 'Ctrl+Y' }
+        { label: 'Deshacer', shortcut: 'Ctrl+Z', action: () => editHistory('undo') },
+        { label: 'Rehacer', shortcut: 'Ctrl+Y', action: () => editHistory('redo') }
       ]
     },
     {
       label: 'Ver',
       items: [
-        { 
-          label: 'Alternar Barra Lateral', 
-          shortcut: 'Ctrl+B', 
-          action: () => toggleSidebar() 
-        },
-        { divider: true },
-        { 
-          label: 'Alternar Terminal', 
-          shortcut: 'Ctrl+`', 
-          action: () => {
-            const store = useSettingsStore.getState();
-            store.setTerminalOpen(!store.isTerminalOpen);
-          } 
-        }
+        { label: 'Alternar barra lateral', shortcut: 'Ctrl+B', action: () => toggleSidebar() },
+        { label: 'Alternar terminal', action: () => setTerminalOpen(!useSettingsStore.getState().isTerminalOpen) }
       ]
     },
     {
       label: 'Terminal',
-      items: [
-        { 
-          label: 'Nueva Terminal', 
-          shortcut: 'Ctrl+Shift+`',
-          action: () => {
-            useSettingsStore.getState().setTerminalOpen(true);
-          }
-        }
-      ]
-    },
-    {
-      label: 'Ayuda',
-      items: [
-        { label: 'Acerca de Visión Studio 2.0' }
-      ]
+      items: [{ label: 'Mostrar terminal', action: () => setTerminalOpen(true) }]
     }
   ];
 
@@ -109,7 +81,7 @@ export default function MenuBar() {
                     key={idx} 
                     className="flex justify-between items-center px-6 py-1.5 hover:bg-[#04395e] cursor-pointer text-[#cccccc] hover:text-white"
                     onClick={() => {
-                      item.action?.();
+                      item.action();
                       setActiveMenu(null);
                     }}
                   >

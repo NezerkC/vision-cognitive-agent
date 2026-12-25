@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatMetric } from './format';
+import { formatAffectiveState, formatMetric } from './format';
 
 describe('formatMetric', () => {
   it('formats a reading with fixed decimals and a suffix', () => {
@@ -11,5 +11,21 @@ describe('formatMetric', () => {
     expect(formatMetric(null, 1, '%')).toBe('—');
     expect(formatMetric(undefined, 1, '%')).toBe('—');
     expect(formatMetric(Number.NaN, 1, '%')).toBe('—');
+  });
+});
+
+describe('formatAffectiveState', () => {
+  it('translates every state the backend can report', () => {
+    expect(['calm', 'strained', 'stressed', 'exhausted'].map(formatAffectiveState)).toEqual([
+      'en calma',
+      'exigido',
+      'estresado',
+      'agotado',
+    ]);
+  });
+
+  it('shows a dash when the backend reported none', () => {
+    expect(formatAffectiveState(null)).toBe('—');
+    expect(formatAffectiveState(undefined)).toBe('—');
   });
 });
