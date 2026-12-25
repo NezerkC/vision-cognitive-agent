@@ -13,8 +13,12 @@ export const isDirty = (file: OpenFile) => file.content !== file.saved;
 
 export const fileName = (path: string) => path.split(/[/\\]/).pop() || path;
 
-/** One key per file: the gateway and git separate folders differently on Windows. */
-const samePath = (a: string, b: string) => a.replace(/\\/g, '/') === b.replace(/\\/g, '/');
+/** One key per file: the gateway, git and user input differ in separators and drive/path casing on Windows. */
+const normalizePath = (path: string) => {
+  const slashes = path.replace(/\\/g, '/');
+  return /^[A-Za-z]:\//.test(slashes) ? slashes.toLowerCase() : slashes;
+};
+const samePath = (a: string, b: string) => normalizePath(a) === normalizePath(b);
 
 interface EditorState {
   files: OpenFile[];
@@ -70,12 +74,12 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const file = find(path);
       if (!file) return true;
       if (!overwrite) {
-        const onDisk = await readFile(path).catch(() => null);
+        const onDisk = await readFile(file.path).catch(() => null);
         if (onDisk !== null && onDisk !== file.saved) return false;
       }
-      await writeFile(path, file.content);
+      await writeFile(file.path, file.content);
       // Edits made while writing stay unsaved.
-      update(path, (current) => ({ ...current, saved: file.content }));
+      update(file.path, (current) => ({ ...current, saved: file.content }));
       return true;
     },
 

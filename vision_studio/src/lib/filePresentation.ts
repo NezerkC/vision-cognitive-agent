@@ -33,3 +33,13 @@ export function relativeParts(path: string, workspace: string): string[] {
   const isInside = root.length > 0 && root.every((part, index) => part.toLowerCase() === parts[index]?.toLowerCase());
   return isInside ? parts.slice(root.length - 1) : parts;
 }
+
+/** Encodes a filesystem path as a file URI so Monaco keeps the extension even with `#`, `?`, spaces or accents. */
+export function modelUri(path: string): string {
+  const normalized = path.replace(/\\/g, '/');
+  const encoded = normalized
+    .split('/')
+    .map((segment, index) => (index === 0 && /^[A-Za-z]:$/.test(segment) ? segment : encodeURIComponent(segment)))
+    .join('/');
+  return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
+}

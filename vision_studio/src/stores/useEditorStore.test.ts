@@ -30,6 +30,19 @@ describe('useEditorStore', () => {
     expect(store().activePath).toBe('C:\\ws\\a.py');
   });
 
+  it('treats Windows paths with different letter casing as the same file', async () => {
+    await store().open('C:\\ws\\a.py');
+    await store().open('c:/WS/A.PY');
+
+    expect(store().files).toHaveLength(1);
+    expect(store().activePath).toBe('C:\\ws\\a.py');
+
+    store().edit('C:\\ws\\a.py', 'updated');
+    expect(await store().save('c:/WS/A.PY')).toBe(true);
+    expect(disk.get('C:\\ws\\a.py')).toBe('updated');
+    expect(isDirty(store().files[0])).toBe(false);
+  });
+
   it('opens nothing when the file cannot be read', async () => {
     await expect(store().open('C:\\ws\\nope.py')).rejects.toThrow('no existe');
     expect(store().files).toEqual([]);

@@ -6,7 +6,7 @@ import ActivityOverlay from './ActivityOverlay';
 import { isDirty, useEditorStore, type OpenFile } from '../../stores/useEditorStore';
 import { useSettingsStore } from '../../stores/useSettingsStore';
 import { saveActiveFile, setMountedEditor } from '../../lib/editorActions';
-import { fileBadge, relativeParts } from '../../lib/filePresentation';
+import { fileBadge, modelUri, relativeParts } from '../../lib/filePresentation';
 
 function Tab({ file, isActive }: { file: OpenFile; isActive: boolean }) {
   const activate = useEditorStore((state) => state.activate);
@@ -90,7 +90,7 @@ export default function CognitiveEditor() {
           <Editor
             height="100%"
             theme="vs-dark"
-            path={active.path}
+            path={modelUri(active.path)}
             defaultValue={active.content}
             value={active.content}
             loading="Abriendo editor..."
